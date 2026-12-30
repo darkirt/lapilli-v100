@@ -93,7 +93,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     bool mze = false;
     if (tree_race && r.logits == nullptr) {
         const char* mz = std::getenv("MUSE_MZE");
-        if (!(mz != nullptr && mz[0] == '0')) {
+        if (mz != nullptr && mz[0] == '1') {
             const bk::SamplerParams& q = sampling_;
             mze = !q.greedy && q.temperature > 0.0f && q.logit_bias == nullptr && q.allow_mask == nullptr &&
                   q.penalty_last_n <= 0 && q.xtc_prob <= 0.0f && q.tfs_z <= 0.0f && q.typical_p <= 0.0f && q.top_a <= 0.0f &&

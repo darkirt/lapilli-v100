@@ -60,8 +60,7 @@ struct Seg {
 struct Args {
     Seg seg[kMaxMatrices];
     const uint16_t* act;       // the group's rows [NC][K], bf16
-    const __half* act_h;       // (WMMA path) the same rows as fp16, [16][K]
-    int K, epi, T;
+    int K, epi;
 };
 template <class T>
 __device__ __forceinline__ T of(const Args& a, int s, T Seg::*m) {
@@ -291,95 +290,6 @@ void ensure_act_half(size_t halves) {
     if (cudaMalloc((void**) &g_act_half, alloc * sizeof(__half)) != cudaSuccess)
         throw std::runtime_error("window_gemm v70: cannot allocate activation scratch");
     g_act_half_cap = alloc;
-}
-
-// (Lapilli, V100) Q8Cols window products on the fp16 tensor cores: convert the bf16 rows once to fp16 (exact for normal
-// values) and multiply int8 codes times fp16 scales into fp16 A tiles. Each warp keeps 16 output rows for all T <= 16
-// columns, so every weight byte is read once per call (the dp4a path reread them for each 8-column group).
-__global__ void __launch_bounds__(128, 6) q8_cols_wmma_kernel(const Args a) {
-    using namespace nvcuda;
-    constexpr int kWarps = 4, kLd = 136;
-    __shared__ __align__(32) __half As[kWarps][16][kLd];
-    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-    const int s = (int) blockIdx.y;
-    const Seg& sg = a.seg[s];
-    const int64_t row0 = ((int64_t) blockIdx.x * kWarps + warp) * 16;
-    if (row0 >= sg.rows) return;
-    const int K = a.K, T = a.T;
-    const int lrow = lane >> 3, lcol = lane & 7;   // 4 rows x 8 x 16B = 4 full 128B lines per load
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-    wmma::fill_fragment(acc, 0.0f);
-#pragma unroll 1
-    for (int kb = 0; kb < K; kb += 128) {
-        const int64_t rbase = row0 + lrow;
-        uint4 cw[4];
-        __half sc[4];
-#pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const int64_t r = rbase + 4 * g;
-            if (r < sg.rows) {
-                cw[g] = basalt::volta::ldg_weight(reinterpret_cast<const uint4*>(
-                    sg.w + (size_t) r * (size_t) K + (size_t) kb + (size_t) lcol * 16));
-                sc[g] = __ldg(sg.sc + (size_t) ((kb >> 5) + (lcol >> 1)) * (size_t) sg.ld_sc + (size_t) r);
-            } else {
-                cw[g] = make_uint4(0u, 0u, 0u, 0u);
-                sc[g] = __float2half(0.0f);
-            }
-        }
-#pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const int rloc = lrow + 4 * g;
-            const __half2 sc2 = __halves2half2(sc[g], sc[g]);
-            uint32_t out[8];
-            const uint32_t words[4] = {cw[g].x, cw[g].y, cw[g].z, cw[g].w};
-            // Bit-exact int8 -> fp16x2 (PRMT + HSUB2 + HMUL2, zero I2F/F2F): 0x6400 | (b ^ 0x80) is 1024 + b,
-            // subtract 1152.0 (0x6480) and scale by the group's fp16 scale.
-            const uint32_t c1152 = 0x64806480u;
-            const __half2 csub = *reinterpret_cast<const __half2*>(&c1152);
-#pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                const uint32_t u = words[w] ^ 0x80808080u;
-                const uint32_t lo = __byte_perm(u, 0x64646464u, 0x4140);
-                const uint32_t hi = __byte_perm(u, 0x64646464u, 0x4342);
-                const __half2 h0 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&lo), csub), sc2);
-                const __half2 h1 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&hi), csub), sc2);
-                out[2 * w + 0] = *reinterpret_cast<const uint32_t*>(&h0);
-                out[2 * w + 1] = *reinterpret_cast<const uint32_t*>(&h1);
-            }
-            uint4* dst = reinterpret_cast<uint4*>(&As[warp][rloc][lcol * 16]);
-            dst[0] = make_uint4(out[0], out[1], out[2], out[3]);
-            dst[1] = make_uint4(out[4], out[5], out[6], out[7]);
-        }
-        __syncwarp();
-#pragma unroll
-        for (int kt = 0; kt < 8; ++kt) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
-            wmma::load_matrix_sync(fa, &As[warp][0][kt * 16], kLd);
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-            wmma::load_matrix_sync(fb, a.act_h + (size_t) ((kb >> 4) + kt) * 256u, 16);
-            wmma::mma_sync(acc, fa, fb, acc);
-        }
-    }
-    auto c_row = [](int l, int e) {
-        return (l & 1) + 8 * ((l >> 2) & 1) + 4 * ((l >> 4) & 1) + (e & 2);
-    };
-    auto c_col = [](int l, int e) { return 8 * ((l >> 3) & 1) + 4 * (e >> 2) + (l & 2) + (e & 1); };
-    const float fbase = sg.row_scales ? 0.0f : sg.scale ? *sg.scale : 1.0f;
-#pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        const int64_t rr = row0 + c_row(lane, e);
-        const int t = c_col(lane, e);
-        if (rr >= sg.rows || t >= T) continue;
-        const float f = sg.row_scales ? sg.row_scales[rr] : fbase;
-        const float v = acc.x[e] * f;
-        const size_t o = (size_t) t * (size_t) sg.ld_y + (size_t) rr;
-        if (a.epi == (int) Epilogue::Store) sg.y[o] = v;
-        else if (a.epi == (int) Epilogue::Add) sg.y[o] += v;
-        else if (sg.y16) {
-            const float old = __uint_as_float((uint32_t) sg.y16[o] << 16);
-            sg.y16[o] = __bfloat16_as_ushort(__float2bfloat16_rn(old + v));
-        }
-    }
 }
 
 __global__ void bf16_rows_to_half_kernel(const uint16_t* __restrict__ src, __half* __restrict__ dst, int T, int K) {
@@ -1047,41 +957,6 @@ void gemm(const Call& c, const void* act, int T, void* stream) {
     if (c.K % kQ8ColsK != 0 || c.K > (1 << 20)) refuse("K is not a multiple of 128", c);
     if (((uintptr_t) act & 15) != 0) refuse("unaligned activations", c);
     const int K = (int) c.K;
-    if (T <= 16) {
-        for (int i = 0; i < c.n; ++i) {
-            const Matrix& m = c.m[i];
-            if (m.rows < 1 || m.rows > (1 << 30) || !m.w || m.scales || ((uintptr_t) m.w & 15) != 0 ||
-                (c.epi == Epilogue::AddBf16 ? !m.y16 : !m.y))
-                refuse("a matrix", c);
-        }
-        ensure_act_half((size_t) 16 * (size_t) K);
-        bf16_rows_to_half_kernel<<<(unsigned) ((K * 16 + 255) / 256), 256, 0, st>>>(
-            static_cast<const uint16_t*>(act), g_act_half, T, K);
-        check("bf16 rows to fp16");
-        Args a{};
-        a.K = K;
-        a.epi = (int) c.epi;
-        a.T = T;
-        a.act_h = g_act_half;
-        for (int i = 0; i < c.n; ++i) {
-            const Matrix& m = c.m[i];
-            Seg& s = a.seg[0];
-            s.w = m.w;
-            s.ld_sc = (int) q8_cols_ld(m.rows);
-            s.sc = reinterpret_cast<const __half*>(m.w + m.rows * c.K);
-            s.scale = m.scale;
-            s.row_scales = m.row_scales;
-            s.ld_y = m.ld_y;
-            s.y = m.y;
-            s.y16 = m.y16;
-            s.rows = (int) m.rows;
-            s.end = 1;
-            const unsigned blocks = (unsigned) ((m.rows + 63) / 64);
-            q8_cols_wmma_kernel<<<dim3(blocks, 1), 128, 0, st>>>(a);
-            check("the Q8Cols WMMA products");
-        }
-        return;
-    }
     Args a{};
     a.K = K;
     a.epi = (int) c.epi;

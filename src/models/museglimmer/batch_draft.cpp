@@ -40,7 +40,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         const char* ze = std::getenv("MUSE_ZE");
         const bool ze_on = !(ze != nullptr && ze[0] == '0');
         const char* mz = std::getenv("MUSE_MZE");
-        const bool mze_on = !(mz != nullptr && mz[0] == '0');   // default: MZE for eligible stochastic requests
+        const bool mze_on = mz != nullptr && mz[0] == '1';   // opt-in: MZE only when MUSE_MZE=1
         const bk::SamplerParams& sp = sampling_;
         const bool sampling_ok = !sp.greedy && sp.temperature > 0.0f && sp.logit_bias == nullptr && sp.allow_mask == nullptr &&
                                  sp.penalty_last_n <= 0 && sp.xtc_prob <= 0.0f && sp.tfs_z <= 0.0f && sp.typical_p <= 0.0f &&
