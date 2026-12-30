@@ -117,6 +117,20 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         return p;
     };
     lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8);
+    if (main && ok && m.pack().has_stq && !m.pack().mx8 && m.context() >= 8192) {
+        const int max_pages = (int) ((m.context() + 63) / 64);
+        const size_t elems = (size_t) max_pages * (size_t) m.geo().n_kv * (size_t) m.geo().hd;
+        const size_t rowgroups = (kRows + 7) / 8;
+        fmm_max_pages = max_pages;
+        fmm_bitmap_words = (max_pages + 31) / 32;
+        fmm_mu = (uint16_t*) a(elems * sizeof(uint16_t));
+        fmm_vmean = (uint16_t*) a(elems * sizeof(uint16_t));
+        fmm_trace = (float*) a((size_t) max_pages * (size_t) m.geo().n_kv * sizeof(float));
+        fmm_mass = (float*) a(rowgroups * (size_t) m.geo().n_kv * (size_t) max_pages * sizeof(float));
+        fmm_sel = (uint16_t*) a(rowgroups * (size_t) m.geo().n_kv * 1024u * sizeof(uint16_t));
+        fmm_sel_cnt = (int*) a(rowgroups * (size_t) m.geo().n_kv * sizeof(int));
+        fmm_bitmap = (uint32_t*) a(rowgroups * (size_t) m.geo().n_kv * (size_t) fmm_bitmap_words * sizeof(uint32_t));
+    }
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
@@ -193,14 +207,26 @@ bool Session::init(std::string& err) {
     lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
     if (ds_ && ok) {
         float sc[2 * kTreeNodes];
-        std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
+        const auto envf = [](const char* name, float def) {
+            const char* e = std::getenv(name);
+            return e && e[0] ? (float) std::atof(e) : def;
+        };
+        const float base = 1.0f / kTreeTemp;
+        float us = envf("MUSE_TREE_USCALE", base), cs = envf("MUSE_TREE_CSCALE", base);
+        const float ud = envf("MUSE_TREE_UDECAY", 1.0f), cd = envf("MUSE_TREE_CDECAY", 1.0f);
+        for (int i = 0; i < kTreeNodes; ++i) {
+            sc[i] = us;
+            sc[kTreeNodes + i] = cs;
+            us *= ud;
+            cs *= cd;
+        }
         if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }
     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
         pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
-                            {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
+                            {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}, {(void**) &mze_h_, 2 * kTreeNodes * sizeof(float)}}) {
             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(*p);
         }

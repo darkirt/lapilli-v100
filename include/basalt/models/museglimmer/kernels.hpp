@@ -136,6 +136,29 @@ struct Prep {
 };
 void attn_prep(const Prep& p, int rows, void* stream);
 
+/// (Lapilli, V100) Page summaries of a global layer's past keys/values for the long-prompt FMM page reader.
+/// Pages are contiguous 64-token blocks: page p covers positions [64p, 64p + 64). mu/vmean hold one fp16 row
+/// per (page, kv_head) [hd]; trace holds sum over channels of the key variance of the page [n_kv] per page.
+struct FmmPrompt {
+    const uint16_t* mu = nullptr;        ///< [pages][n_kv][hd] fp16 bits
+    const uint16_t* vmean = nullptr;     ///< [pages][n_kv][hd] fp16 bits
+    const float* trace = nullptr;        ///< [pages][n_kv]
+    float* mass = nullptr;               ///< [ceil(rows/8)][n_kv][mass_stride] ranking workspace
+    int mass_stride = 0;
+    uint16_t* sel = nullptr;             ///< [ceil(rows/8)][n_kv][sel_stride] selected page ids
+    int sel_stride = 0;
+    int* sel_cnt = nullptr;              ///< [ceil(rows/8)][n_kv] selected count
+    uint32_t* bitmap = nullptr;          ///< [ceil(rows/8)][n_kv][bitmap_words] selected page bits
+    int bitmap_words = 0;
+    int chunks = 0;                      ///< decode: fixed split count used by the FMM attention (0: exact)
+    int page_limit = 0;                  ///< pages [1, page_limit) are eligible far-field pages
+    int top_pages = 0;                   ///< pages read exactly
+    int min_pos = 0;                     ///< query block end position at which the reader activates
+    int local = 1024;                    ///< most recent positions always read exactly
+    float var_gain = 0.f;                ///< natural-log variance bonus factor (0.5 * q_scale^2 / hd)
+    float var_clamp = 4.f;                ///< natural-log cap of the variance bonus
+};
+
 /// Attention of each row over its conversation's cells: a window layer's positions (pos - window, pos], a global
 /// layer's [0, pos]; scores q . k (the scale is in q), softmax in fp32; the output times sigmoid(gate). The keys are
 /// split in chunks by the row's own key count (so a row's bits do not depend on the other rows), each chunk a block, the
@@ -158,6 +181,12 @@ struct Attn {
     float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
+    /// (Lapilli, V100) fast-affine output projection: attn_merge fuses the output's input Hadamard/scale + block amax
+    /// instead of writing bf16 act; `out_raw` is [rows][n_head*hd] FP32 and `out_amax` is [n_head][rows] FP32.
+    const uint16_t* out_suh = nullptr;
+    float* out_raw = nullptr;
+    float* out_amax = nullptr;
+    FmmPrompt fmm;                       ///< decode FMM workspace (empty: exact decode attention)
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
@@ -192,8 +221,17 @@ struct AttnPrompt {
     void* stage_k = nullptr;
     void* stage_v = nullptr;
     size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane
+    FmmPrompt fmm;                       ///< empty: exact prompt attention
+
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
+
+/// (Lapilli, V100) Build/update contiguous 64-token page summaries [page_begin, page_end) of a global layer's cache.
+/// The caches hold cells for positions [0, page_end * 64); mu/vmean/trace are laid out as in FmmPrompt.
+void fmm_pages_build(const SegKv& kv, KvType kv_type, int n_kv, int hd,
+                     uint16_t* mu, uint16_t* vmean, float* trace,
+                     int page_begin, int page_end, void* stream,
+                     const int32_t* pos = nullptr, const int32_t* tree = nullptr, int rows = 0, int local = 0);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
@@ -227,5 +265,19 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
+
+/// (Lapilli, V100) An NVFP4_PLANES matrix [rows][K] (E2M1 codes x UE4M3 group scales, without the tensor scale) rounded
+/// into window_gemm's Format::Q8Cols: int8 codes [rows][K] at `codes_out`, then fp16 scales [K/32][ld] at `scales_out`.
+/// The product then applies the matrix's own FP32 tensor scale (wgemm::Matrix::scale).
+void nvfp4_planes_to_q8cols(const uint8_t* planes, int64_t rows, int64_t K, uint8_t* codes_out, uint16_t* scales_out,
+                            int64_t ld, void* stream);
+
+/// (Lapilli, V100) out[r][i] = bf16(silu(gate[r][i]) * up[r][i]) for rows x width (the Q8Cols SwiGLU epilogue the
+/// Volta window_gemm lacks; gate and up come from two separate Q8Cols calls).
+void swiglu_bf16(const float* gate, const float* up, void* out, int rows, int width, void* stream);
+
+/// (Lapilli, V100) A Q8Cols matrix (`w.rows` x `w.K`, codes followed by fp16 scales [K/32][ld]) as BF16 rows
+/// [rows][K] for the prompt path's cuBLAS products (the matrix's FP32 tensor scale stays the product's alpha).
+void q8cols_to_bf16(const uint8_t* q8cols, int64_t rows, int64_t K, uint16_t* out, void* stream);
 
 }  // namespace basalt::models::museglimmer

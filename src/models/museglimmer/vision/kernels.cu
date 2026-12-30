@@ -1,10 +1,13 @@
 // src/models/museglimmer/vision/kernels.cu - see kernels.hpp. The attention is adapted from src/vision/vision_kernels.cu's
 // flash attention (heads of 96, a block table of windows and frames, fp32 out).
 #include "models/museglimmer/vision/kernels.hpp"
+#include "basalt/kernels/volta_card.hpp"
+#include "basalt/kernels/volta_compat.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <mma.h>
 
 namespace basalt::models::museglimmer::vision {
 
@@ -133,6 +136,15 @@ __global__ void ln_bf16_k(const float* x, const float* w, const float* b, int W,
     for (int c = threadIdx.x; c < W; c += kThreads) y[(size_t) r * W + c] = __float2bfloat16_rn((xr[c] - mean) * inv * w[c] + b[c]);
 }
 
+__global__ void ln_f16_k(const float* x, const float* w, const float* b, int W, float eps, __half* y) {
+    __shared__ float sh[kThreads / 32];
+    const int r = blockIdx.x;
+    const float* xr = x + (size_t) r * W;
+    float mean, inv;
+    row_stats(xr, W, eps, mean, inv, sh);
+    for (int c = threadIdx.x; c < W; c += kThreads) y[(size_t) r * W + c] = __float2half_rn((xr[c] - mean) * inv * w[c] + b[c]);
+}
+
 __global__ void mx8_k(const float* x, const float* bias, bool gelu, int cols, int ld, uint8_t* codes, uint8_t* scales) {
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int g = warp; g < cols / 32; g += kThreads / 32) {
@@ -167,9 +179,18 @@ __global__ void qkv_k(const float* g, const float* bias, const int32_t* order, c
 }
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#ifdef BASALT_VOLTA_ASM
+    const uint32_t av[4] = {a[0], a[1], a[2], a[3]};
+    const uint32_t bv[2] = {b0, b1};
+    const float cv[4] = {c[0], c[1], c[2], c[3]};
+    float dv[4] = {0.f, 0.f, 0.f, 0.f};
+    basalt::volta::mma_m16n8k16_f32<false>(dv, av, bv, cv);
+    c[0] = dv[0]; c[1] = dv[1]; c[2] = dv[2]; c[3] = dv[3];
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
@@ -278,7 +299,13 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
             for (int dt = 0; dt < NT; ++dt) {
                 uint32_t b0, b1;
                 const uint32_t addr = (uint32_t) __cvta_generic_to_shared(&sV[(kt * 16 + (lane & 15)) * DS + dt * 8]);
+#ifdef BASALT_VOLTA_ASM
+                uint32_t lr[2] = {};
+                basalt::volta::ldsm<2, true>(lr, addr);
+                b0 = lr[0]; b1 = lr[1];
+#else
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(addr));
+#endif
                 mma16816(o[dt], a, b0, b1);
             }
         }
@@ -295,6 +322,134 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
         const int col = h * HD + dt * 8 + tg * 2;
         if (ra < e.q1) *reinterpret_cast<float2*>(&O[(size_t) ra * OW + col]) = make_float2(o[dt][0] * i0, o[dt][1] * i0);
         if (rb < e.q1) *reinterpret_cast<float2*>(&O[(size_t) rb * OW + col]) = make_float2(o[dt][2] * i1, o[dt][3] * i1);
+    }
+}
+
+// (Lapilli, V100) Native WMMA vision attention: the emulated m16n8k16 path above runs at ~0.8 TFLOPS on Volta; this
+// uses nvcuda::wmma 16x16x16 (FP16 inputs, FP32 accumulation) for the 96-wide heads over 16-key tiles.
+__global__ void __launch_bounds__(128) attention_wmma_k(const __half* __restrict__ Q, const __half* __restrict__ K,
+                                                         const __half* __restrict__ V, const AttnBlock* __restrict__ tab,
+                                                         int n, int heads, float* __restrict__ O, float scale) {
+    using namespace nvcuda;
+    constexpr int HD_ = 96, DS = 104, kTiles = 6;
+    __shared__ __align__(32) __half Qsh[4][16][DS];
+    __shared__ __align__(32) __half Ksh[16][DS];
+    __shared__ __align__(32) __half Vsh[16][DS];
+    __shared__ __align__(32) float Ssh[4][16][16];
+    __shared__ float msh[4][16], lsh[4][16], ash[4][16];
+    const AttnBlock e = tab[blockIdx.x];
+    const int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int OW = heads * HD_;
+    const __half* Qh = Q + (size_t) h * n * HD_;
+    const __half* Kh = K + (size_t) h * n * HD_;
+    const __half* Vh = V + (size_t) h * n * HD_;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    for (int i = tid; i < 64 * 12; i += 128) {
+        const int r = i / 12, c = i % 12;
+        const int row = e.q0 + r;
+        *reinterpret_cast<uint4*>(&Qsh[r >> 4][r & 15][c * 8]) =
+            row < e.q1 ? *reinterpret_cast<const uint4*>(Qh + (size_t) row * HD_ + c * 8) : zero4;
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qf[kTiles];
+#pragma unroll
+    for (int kt = 0; kt < kTiles; ++kt) wmma::load_matrix_sync(qf[kt], &Qsh[warp][0][kt * 16], DS);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> Oacc[kTiles];
+#pragma unroll
+    for (int f = 0; f < kTiles; ++f) wmma::fill_fragment(Oacc[f], 0.f);
+    if (lane < 16) msh[warp][lane] = -INFINITY, lsh[warp][lane] = 0.f;
+    for (int k0 = e.k0; k0 < e.k1; k0 += 16) {
+        for (int i = tid; i < 16 * 12; i += 128) {
+            const int r = i / 12, c = i % 12;
+            const int key = k0 + r;
+            const bool ok = key < e.k1;
+            *reinterpret_cast<uint4*>(&Ksh[r][c * 8]) =
+                ok ? *reinterpret_cast<const uint4*>(Kh + (size_t) key * HD_ + c * 8) : zero4;
+            *reinterpret_cast<uint4*>(&Vsh[r][c * 8]) =
+                ok ? *reinterpret_cast<const uint4*>(Vh + (size_t) key * HD_ + c * 8) : zero4;
+        }
+        __syncthreads();
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> sc;
+        wmma::fill_fragment(sc, 0.f);
+#pragma unroll
+        for (int kt = 0; kt < kTiles; ++kt) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fb, &Ksh[0][kt * 16], DS);
+            wmma::mma_sync(sc, qf[kt], fb, sc);
+        }
+        wmma::store_matrix_sync(&Ssh[warp][0][0], sc, 16, wmma::mem_row_major);
+        __syncwarp();
+        const int srow = lane & 15, khalf = lane >> 4;
+        float rowbuf[8];
+        {
+            const int qrow = e.q0 + warp * 16 + srow;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int col = khalf * 8 + j;
+                const bool ok = qrow < e.q1 && k0 + col < e.k1;
+                rowbuf[j] = ok ? Ssh[warp][srow][col] * scale : -INFINITY;
+            }
+        }
+        __syncwarp();
+        __half* P = reinterpret_cast<__half*>(&Ssh[warp][0][0]);
+        {
+            float rmax = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) rmax = fmaxf(rmax, rowbuf[j]);
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 16));
+            const float old_m = msh[warp][srow];
+            const float new_m = fmaxf(old_m, rmax);
+            const float alpha = (new_m != -INFINITY && old_m != -INFINITY) ? __expf(old_m - new_m) : 0.f;
+            float sum = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float p = (rowbuf[j] == -INFINITY) ? 0.f : __expf(rowbuf[j] - new_m);
+                sum += p;
+                P[srow * 16 + khalf * 8 + j] = __float2half_rn(p);
+            }
+            sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+            if (khalf == 0) {
+                msh[warp][srow] = new_m;
+                lsh[warp][srow] = lsh[warp][srow] * alpha + sum;
+                ash[warp][srow] = alpha;
+            }
+        }
+        __syncwarp();
+        bool any_rescale = false;
+        if (khalf == 0) any_rescale = ash[warp][srow] != 1.0f;
+        any_rescale = __any_sync(0xffffffffu, any_rescale);
+        if (any_rescale) {
+#pragma unroll
+            for (int f = 0; f < kTiles; ++f)
+#pragma unroll
+                for (int e2 = 0; e2 < 8; ++e2) {
+                    const int row = (lane & 1) + 8 * ((lane >> 2) & 1) + 4 * ((lane >> 4) & 1) + (e2 & 2);
+                    Oacc[f].x[e2] *= ash[warp][row];
+                }
+        }
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pa;
+        wmma::load_matrix_sync(pa, P, 16);
+#pragma unroll
+        for (int f = 0; f < kTiles; ++f) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vb;
+            wmma::load_matrix_sync(vb, &Vsh[0][f * 16], DS);
+            wmma::mma_sync(Oacc[f], pa, vb, Oacc[f]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int f = 0; f < kTiles; ++f) {
+        wmma::store_matrix_sync(&Ssh[warp][0][0], Oacc[f], 16, wmma::mem_row_major);
+        __syncwarp();
+        for (int idx = lane; idx < 256; idx += 32) {
+            const int r = idx >> 4, c = idx & 15;
+            const int qrow = e.q0 + warp * 16 + r;
+            if (qrow >= e.q1) continue;
+            const float lv = lsh[warp][r];
+            const float inv = lv > 0.f ? 1.f / lv : 0.f;
+            O[(size_t) qrow * OW + (size_t) h * HD_ + (size_t) f * 16 + (size_t) c] = Ssh[warp][r][c] * inv;
+        }
+        __syncwarp();
     }
 }
 
@@ -317,6 +472,20 @@ __global__ void nvfp4_bf16_k(const uint8_t* planes, int rows, int K, __nv_bfloat
     const uint8_t c = planes[j];
     y[(size_t) r * K + k] = __float2bfloat16_rn(kE2M1[c & 15] * s);
     y[(size_t) r * K + k + 1] = __float2bfloat16_rn(kE2M1[c >> 4] * s);
+}
+
+__global__ void nvfp4_f16_k(const uint8_t* planes, int rows, int K, __half* y) {
+    const size_t j = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= (size_t) rows * K / 2) return;
+    const int r = (int) (j / (K / 2)), k = (int) (j % (K / 2)) * 2, g = k / 16, G = K / 16;
+    const uint8_t* sc = planes + (size_t) rows * K / 2;
+    const size_t at = (((size_t) (r / 128) * (G / 4) + g / 4) * 32 + r % 32) * 16 + ((r % 128) / 32) * 4 + g % 4;
+    __nv_fp8_e4m3 e;
+    e.__x = sc[at];
+    const float s = (float) e;
+    const uint8_t c = planes[j];
+    y[(size_t) r * K + k] = __float2half_rn(kE2M1[c & 15] * s);
+    y[(size_t) r * K + k + 1] = __float2half_rn(kE2M1[c >> 4] * s);
 }
 
 // One merged row's slot per block: pooled patch (pr, pc) of the (gh / pool) x (gw / pool) grid, the fp32 mean of its pool x pool
@@ -357,6 +526,35 @@ __global__ void rms_k(float* x, int cols, float eps) {
     for (int c = threadIdx.x; c < cols; c += kThreads) xr[c] *= inv;
 }
 
+__device__ __forceinline__ float ue8m0_f(uint32_t sb) {
+    // UE8M0 value 2^(sb - 127); sb = 0 is the subnormal 2^-127, sb = 255 is NaN/inf in the format.
+    if (sb == 0u) return __uint_as_float(0x00400000u);
+    if (sb >= 255u) return __uint_as_float(0x7f800000u);
+    return __uint_as_float(sb << 23);
+}
+
+__global__ void mxfp8_weights_f16_k(const uint8_t* __restrict__ blocks, int64_t rows, int64_t K, __half* __restrict__ y) {
+    const int64_t b = (int64_t) blockIdx.x;
+    const int nb = (int) (K >> 7);
+    const int row = (int) (b / nb), kb = (int) (b - (int64_t) row * nb);
+    const uint8_t* p = blocks + b * 132;
+    const int lane = (int) threadIdx.x;
+    const float sc = ue8m0_f((uint32_t) p[lane >> 5]);
+    const float v = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) p[4 + lane], __NV_E4M3))) * sc;
+    y[(size_t) row * (size_t) K + (size_t) kb * 128u + (size_t) lane] = __float2half_rn(v);
+}
+
+__global__ void mxfp8_act_f16_k(const uint8_t* __restrict__ act, int64_t rows, int64_t K, __half* __restrict__ y) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = rows * K;
+    if (idx >= total) return;
+    const int row = (int) (idx / K), col = (int) (idx - (int64_t) row * K);
+    const int64_t soff = ((rows * K + 15) & ~(int64_t) 15);
+    const uint8_t sb = act[soff + (size_t) row * (size_t) (K >> 5) + (size_t) (col >> 5)];
+    const float v = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) act[idx], __NV_E4M3))) * ue8m0_f(sb);
+    y[idx] = __float2half_rn(v);
+}
+
 }  // namespace
 
 void launch_patch_rows(const uint8_t* a, const uint8_t* b, int gw, int n, float* rows, cudaStream_t s) {
@@ -377,9 +575,24 @@ void launch_ln_bf16(const float* x, const float* w, const float* b, int rows, in
     if (rows > 0) ln_bf16_k<<<rows, kThreads, 0, s>>>(x, w, b, W, eps, (__nv_bfloat16*) y);
 }
 
+void launch_ln_f16(const float* x, const float* w, const float* b, int rows, int W, float eps, uint16_t* y, cudaStream_t s) {
+    if (rows > 0) ln_f16_k<<<rows, kThreads, 0, s>>>(x, w, b, W, eps, (__half*) y);
+}
+
 void launch_mx8(const float* x, const float* bias, bool gelu, int rows, int cols, int ld, void* act, cudaStream_t s) {
     uint8_t* codes = (uint8_t*) act;
     if (rows > 0) mx8_k<<<rows, kThreads, 0, s>>>(x, bias, gelu, cols, ld, codes, codes + (size_t) rows * cols);
+}
+
+void launch_mxfp8_weights_f16(const uint8_t* blocks, int rows, int K, uint16_t* y, cudaStream_t s) {
+    if (rows <= 0 || K <= 0) return;
+    const int64_t nb = (int64_t) rows * (K >> 7);
+    if (nb > 0) mxfp8_weights_f16_k<<<(unsigned) nb, 128, 0, s>>>(blocks, rows, K, (__half*) y);
+}
+
+void launch_mxfp8_act_f16(const uint8_t* act, int rows, int K, uint16_t* y, cudaStream_t s) {
+    const size_t total = (size_t) rows * (size_t) K;
+    if (total) mxfp8_act_f16_k<<<blocks(total, 256), 256, 0, s>>>(act, rows, K, (__half*) y);
 }
 
 void launch_qkv(const float* g, const float* bias, const int32_t* order, const float* inv_freq, int gw, int r0, int rows,
@@ -391,9 +604,14 @@ void launch_qkv(const float* g, const float* bias, const int32_t* order, const f
 void launch_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, const AttnBlock* tab, int count, int n,
                       int heads, float* out, cudaStream_t s) {
     if (count < 1) return;
-    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
-    attention_k<<<dim3((unsigned) count, (unsigned) heads), 128, 0, s>>>((const __half*) q, (const __half*) k, (const __half*) v,
-                                                                         tab, n, heads, out, scale_log2);
+    const float scale = 1.0f / sqrtf((float) HD);
+    const float scale_log2 = 1.4426950408889634f * scale;
+    if (basalt::volta::card())
+        attention_wmma_k<<<dim3((unsigned) count, (unsigned) heads), 128, 0, s>>>((const __half*) q, (const __half*) k,
+                                                                             (const __half*) v, tab, n, heads, out, scale);
+    else
+        attention_k<<<dim3((unsigned) count, (unsigned) heads), 128, 0, s>>>((const __half*) q, (const __half*) k, (const __half*) v,
+                                                                             tab, n, heads, out, scale_log2);
 }
 
 void launch_bias_residual(float* x, const float* g, const float* bias, int rows, int cols, cudaStream_t s) {
@@ -404,6 +622,11 @@ void launch_bias_residual(float* x, const float* g, const float* bias, int rows,
 void launch_nvfp4_bf16(const uint8_t* planes, int rows, int K, uint16_t* y, cudaStream_t s) {
     const size_t total = (size_t) rows * K / 2;
     if (total) nvfp4_bf16_k<<<blocks(total, 256), 256, 0, s>>>(planes, rows, K, (__nv_bfloat16*) y);
+}
+
+void launch_nvfp4_f16(const uint8_t* planes, int rows, int K, uint16_t* y, cudaStream_t s) {
+    const size_t total = (size_t) rows * K / 2;
+    if (total) nvfp4_f16_k<<<blocks(total, 256), 256, 0, s>>>(planes, rows, K, (__half*) y);
 }
 
 void launch_post_pool_shuffle(const float* x, const int32_t* at, const float* w, const float* b, int gh, int gw, int pool, int W,

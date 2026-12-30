@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/volta_compat.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -50,29 +51,86 @@ __host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
 }
 __host__ __device__ constexpr int pair_step_end(int n, int t) { return ((t + 1) * n) >> 4; }
 
-__device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
+template<bool SCALE = true>
+__device__ __forceinline__ uint32_t pair_bits_rot3_t(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
     const uint32_t h0 = product & mask0;
     const uint32_t h1 = __funnelshift_l(product, product, 3) & mask1_rot3;
     const uint32_t lo = __byte_perm(h0, h1, 0x5410);
     const uint32_t hi = __byte_perm(h0, h1, 0x7632);
     const __half2 sum = __hadd2(*(const __half2*) &lo, *(const __half2*) &hi);
+    if constexpr (!SCALE) return *(const uint32_t*) &sum;
     const __half2 scale = __halves2half2(__ushort_as_half(0x6c00u), __ushort_as_half(0x6c00u));
     const __half2 w = __hmul2(sum, scale);
     return *(const uint32_t*) &w;
 }
 
+__device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
+    return pair_bits_rot3_t<true>(cw, mult, mask0, mask1_rot3);
+}
+
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#ifdef BASALT_VOLTA_ASM
+    const uint32_t b[2] = {b0, b1};
+    const float c[4] = {d[0], d[1], d[2], d[3]};
+    basalt::volta::mma_m16n8k16_f32<false>(d, a, b, c);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 // 2x GeForce sm_120 rate FP16-accumulate MMA (used for per-128-K-block partial sums folded into FP32 outer accum).
 __device__ __forceinline__ void mma16816_f16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#ifdef BASALT_VOLTA_ASM
+    const uint32_t b[2] = {b0, b1};
+    const uint32_t c[2] = {d[0], d[1]};
+    basalt::volta::mma_m16n8k16_f16(d, a, b, c);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                  : "+r"(d[0]), "+r"(d[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+// (Lapilli, V100) mma16816_f16 for a single-token window (T == 1): computes only output column 0, which is all the T = 1
+// caller stores. m16n8k16's A fragment is already one row group per gid = lane/4 and 4 K positions per tig = lane%4;
+// B's column 0 lives in lanes 0..3, so two shuffles per register bring it to every gid, and two xor reductions over tig
+// complete the K sum. About an order of magnitude fewer instructions than the generic Volta FMA emulation.
+__device__ __forceinline__ void mma16816_f16_t1(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#ifdef BASALT_VOLTA_ASM
+    const int lane = (int) (threadIdx.x & 31u), tig = lane & 3;
+    const uint32_t bw0 = __shfl_sync(0xffffffffu, b0, tig);
+    const uint32_t bw1 = __shfl_sync(0xffffffffu, b1, tig);
+    const float b0l = __half2float(__ushort_as_half((unsigned short) (bw0 & 0xffffu)));
+    const float b0h = __half2float(__ushort_as_half((unsigned short) (bw0 >> 16)));
+    const float b1l = __half2float(__ushort_as_half((unsigned short) (bw1 & 0xffffu)));
+    const float b1h = __half2float(__ushort_as_half((unsigned short) (bw1 >> 16)));
+    const auto dot = [&](uint32_t x0, uint32_t x1) {
+        const float w0 = __half2float(__ushort_as_half((unsigned short) (x0 & 0xffffu)));
+        const float w1 = __half2float(__ushort_as_half((unsigned short) (x0 >> 16)));
+        const float w2 = __half2float(__ushort_as_half((unsigned short) (x1 & 0xffffu)));
+        const float w3 = __half2float(__ushort_as_half((unsigned short) (x1 >> 16)));
+        return w0 * b0l + w1 * b0h + w2 * b1l + w3 * b1h;
+    };
+    float r0 = __half2float(__ushort_as_half((unsigned short) (d[0] & 0xffffu)));
+    float r1 = __half2float(__ushort_as_half((unsigned short) (d[1] & 0xffffu)));
+    const float p0 = dot(a[0], a[2]);
+    const float p1 = dot(a[1], a[3]);
+    const int base = lane & ~3;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        r0 += __shfl_sync(0xffffffffu, p0, base + t);
+        r1 += __shfl_sync(0xffffffffu, p1, base + t);
+    }
+    const __half2 h0 = __floats2half2_rn(r0, r0);
+    const __half2 h1 = __floats2half2_rn(r1, r1);
+    d[0] = *reinterpret_cast<const uint32_t*>(&h0);
+    d[1] = *reinterpret_cast<const uint32_t*>(&h1);
+#else
+    mma16816_f16(d, a, b0, b1);
+#endif
 }
 
 // Fold one FP16 pair-accumulated 16x8 block into FP32 outer accumulators with identical rounding order in every
@@ -95,34 +153,80 @@ __device__ __forceinline__ void fold_f16_block(float (&rh0)[4], float (&rh1)[4],
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
+#ifdef BASALT_VOLTA_ASM
+    basalt::volta::cp_async<16>((unsigned) __cvta_generic_to_shared(smem_ptr), glob_ptr);
+#else
     const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+#endif
 }
 
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void cp_async_commit() {
+#ifdef BASALT_VOLTA_ASM
+    basalt::volta::cp_async_commit();
+#else
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
 
 template<int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {
+#ifdef BASALT_VOLTA_ASM
+    basalt::volta::cp_async_wait<N_WAIT>();
+#else
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
+#endif
 }
 
-// Compile-time PAIR1 bit-window extractor for hot rates (n = 40, 48, 56, 64).
+// Compile-time PAIR1 bit-window extractor for hot rates (n = 40, 48, 56, 64). Compact W16 windows (Sushi OPT1/OPT2,
+// upstream PR #5185): N=48 reads 2 words instead of 4, N=64 uses its two shared words (w[2]/w[3] duplicate w[0]/w[1]),
+// other kind-2 rates read 3 words.
 template<int N>
 struct StaticPairWin {
     static constexpr int W = N >> 1;
     static constexpr int kind = (pair_step_end(N, 7) - pair_step_end(N, 1) + 16 <= 32) ? 1 : 2;
-    static constexpr int NW = kind == 1 ? 2 : 4;
+    static constexpr bool kPair64 = (N == 64);
+    static constexpr bool kPair48 = (N == 48);
+    static constexpr bool kPair3 = kind == 2 && !kPair64 && !kPair48;
+    static constexpr int NW = (kind == 1 || kPair64 || kPair48) ? 2 : 3;
     int idx[NW];
     int sh[2];
+    bool same;
     __device__ __forceinline__ explicit StaticPairWin(int lane) {
-        const int e0 = pair_step_end(N, 8 * lane - 1);
-#pragma unroll
-        for (int g = 0; g < (kind == 1 ? 1 : 2); ++g) {
-            const int e = e0 + (kind == 1 ? pair_step_end(N, 7) : pair_step_end(N, 4 * g + 3));
+        if constexpr (kPair64) {
+            idx[0] = lane;
+            idx[1] = (lane + 31) & 31;
+            sh[0] = 16;
+            sh[1] = 0;
+            same = true;
+        } else if constexpr (kPair48) {
+            const int e0 = pair_step_end(N, 8 * lane - 1);
+            const int ea = e0 + pair_step_end(N, 3), eb = e0 + pair_step_end(N, 7);
+            const int hi0 = (ea - 1) >> 5, hi1 = (eb - 1) >> 5;
+            idx[0] = hi1;
+            idx[1] = hi1 == 0 ? W - 1 : hi1 - 1;
+            sh[0] = ((hi0 + 1) << 5) - ea;
+            sh[1] = ((hi1 + 1) << 5) - eb;
+            same = hi1 == hi0;
+        } else if constexpr (kind == 1) {
+            const int e0 = pair_step_end(N, 8 * lane - 1);
+            const int e = e0 + pair_step_end(N, 7);
             const int hi = (e - 1) >> 5, m1 = hi == 0 ? W - 1 : hi - 1;
-            sh[g] = ((hi + 1) << 5) - e;
-            idx[2 * g] = hi;
-            idx[2 * g + 1] = m1;
+            sh[0] = ((hi + 1) << 5) - e;
+            sh[1] = 0;
+            idx[0] = hi;
+            idx[1] = m1;
+            same = true;
+        } else {
+            const int e0 = pair_step_end(N, 8 * lane - 1);
+            const int ea = e0 + pair_step_end(N, 3), eb = e0 + pair_step_end(N, 7);
+            const int hi0 = (ea - 1) >> 5, hi1 = (eb - 1) >> 5;
+            idx[0] = hi0;
+            idx[1] = hi0 == 0 ? W - 1 : hi0 - 1;
+            idx[2] = hi1;
+            sh[0] = ((hi0 + 1) << 5) - ea;
+            sh[1] = ((hi1 + 1) << 5) - eb;
+            same = hi1 == hi0;
         }
     }
     static __device__ __forceinline__ uint32_t ext16(uint32_t v, int o) {
@@ -131,6 +235,7 @@ struct StaticPairWin {
         if (o == 16) return v >> 16;
         return (v >> o) & 0xffffu;
     }
+    template<bool SCALE = true>
     __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t (&a)[4]) const {
         constexpr PairRow p = pair_row(N);
         constexpr uint32_t m1 = pair_mask1_rot3(p);
@@ -142,17 +247,26 @@ struct StaticPairWin {
             st5 = ext16(v, pair_step_end(N, 7) - pair_step_end(N, 5));
             st7 = v & 0xffffu;
         } else {
-            const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
-            const uint32_t v1 = __funnelshift_r(w[2], w[3], sh[1]);
+            uint32_t v0, v1;
+            if constexpr (kPair48) {
+                v0 = __funnelshift_r(same ? w[0] : w[1], w[1], sh[0]);
+                v1 = __funnelshift_r(w[0], w[1], sh[1]);
+            } else if constexpr (kPair64) {
+                v0 = __funnelshift_r(w[0], w[1], sh[0]);
+                v1 = w[0];
+            } else {
+                v0 = __funnelshift_r(w[0], w[1], sh[0]);
+                v1 = __funnelshift_r(w[2], same ? w[1] : w[0], sh[1]);
+            }
             st1 = ext16(v0, pair_step_end(N, 3) - pair_step_end(N, 1));
             st3 = v0 & 0xffffu;
             st5 = ext16(v1, pair_step_end(N, 7) - pair_step_end(N, 5));
             st7 = v1 & 0xffffu;
         }
-        a[0] = pair_bits_rot3(st1, p.mult, p.mask0, m1);
-        a[1] = pair_bits_rot3(st5, p.mult, p.mask0, m1);
-        a[2] = pair_bits_rot3(st3, p.mult, p.mask0, m1);
-        a[3] = pair_bits_rot3(st7, p.mult, p.mask0, m1);
+        a[0] = pair_bits_rot3_t<SCALE>(st1, p.mult, p.mask0, m1);
+        a[1] = pair_bits_rot3_t<SCALE>(st5, p.mult, p.mask0, m1);
+        a[2] = pair_bits_rot3_t<SCALE>(st3, p.mult, p.mask0, m1);
+        a[3] = pair_bits_rot3_t<SCALE>(st7, p.mult, p.mask0, m1);
     }
 };
 
@@ -190,21 +304,22 @@ struct DynPairWin {
             d[1] = (uint32_t) (e7 - e5);
         }
     }
+    template<bool SCALE = true>
     __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t mult, uint32_t mask0, uint32_t mask1,
                                          uint32_t (&a)[4]) const {
         if constexpr (KIND == 1) {
             const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
-            a[0] = pair_bits_rot3((v >> d[0]) & 0xffffu, mult, mask0, mask1);
-            a[1] = pair_bits_rot3((v >> d[2]) & 0xffffu, mult, mask0, mask1);
-            a[2] = pair_bits_rot3((v >> d[1]) & 0xffffu, mult, mask0, mask1);
-            a[3] = pair_bits_rot3(v & 0xffffu, mult, mask0, mask1);
+            a[0] = pair_bits_rot3_t<SCALE>((v >> d[0]) & 0xffffu, mult, mask0, mask1);
+            a[1] = pair_bits_rot3_t<SCALE>((v >> d[2]) & 0xffffu, mult, mask0, mask1);
+            a[2] = pair_bits_rot3_t<SCALE>((v >> d[1]) & 0xffffu, mult, mask0, mask1);
+            a[3] = pair_bits_rot3_t<SCALE>(v & 0xffffu, mult, mask0, mask1);
         } else {
             const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
             const uint32_t v1 = __funnelshift_r(w[2], w[3], sh[1]);
-            a[0] = pair_bits_rot3((v0 >> d[0]) & 0xffffu, mult, mask0, mask1);
-            a[1] = pair_bits_rot3((v1 >> d[1]) & 0xffffu, mult, mask0, mask1);
-            a[2] = pair_bits_rot3(v0 & 0xffffu, mult, mask0, mask1);
-            a[3] = pair_bits_rot3(v1 & 0xffffu, mult, mask0, mask1);
+            a[0] = pair_bits_rot3_t<SCALE>((v0 >> d[0]) & 0xffffu, mult, mask0, mask1);
+            a[1] = pair_bits_rot3_t<SCALE>((v1 >> d[1]) & 0xffffu, mult, mask0, mask1);
+            a[2] = pair_bits_rot3_t<SCALE>(v0 & 0xffffu, mult, mask0, mask1);
+            a[3] = pair_bits_rot3_t<SCALE>(v1 & 0xffffu, mult, mask0, mask1);
         }
     }
 };

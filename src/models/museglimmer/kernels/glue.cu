@@ -287,7 +287,58 @@ __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int6
         out[r * n + i] = cap * tanhf(in[r * ld_in + i] * mult * inv);
 }
 
+// (Lapilli, V100) One thread per (row, 32-value block): NVFP4_PLANES (E2M1 x UE4M3 group scale, without the tensor scale)
+// rounded to window_gemm's Q8Cols as e4m3_to_q8_cols rounds: roundf, halves away from zero.
+__global__ void nvfp4_planes_to_q8cols_kernel(const uint8_t* __restrict__ planes, int64_t rows, int64_t K,
+                                              uint8_t* __restrict__ out_codes, __half* __restrict__ out_scales,
+                                              int64_t ld) {
+    const int64_t nb = K / 32;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * nb) return;
+    const int64_t r = i / nb, b = i - r * nb;
+    const uint8_t* codes = planes + (size_t) r * (size_t) (K / 2);
+    const uint8_t* scales = planes + bk::nvfp4p::scale_offset(rows, K);
+    float x[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int k = (int) (b * 32 + j);
+        const uint8_t byte = codes[k >> 1];
+        const int nib = (k & 1) ? (int) (byte >> 4) : (int) (byte & 0xf);
+        const uint8_t sb = scales[bk::nvfp4p::scale_index(r, k / 16, K)];
+        const float gs = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sb, __NV_E4M3)));
+        x[j] = e2m1(nib) * gs;
+        amax = fmaxf(amax, fabsf(x[j]));
+    }
+    const float d = amax / 127.0f;
+    const float id = d > 0.0f ? 1.0f / d : 0.0f;
+    out_scales[b * ld + r] = __float2half(d);
+    uint8_t* q = out_codes + (size_t) r * (size_t) K + (size_t) b * 32;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) q[j] = (uint8_t) (int8_t) roundf(x[j] * id);
+}
+
+__global__ void swiglu_bf16_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                   uint16_t* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[i];
+    const float h = (g / (1.0f + expf(-g))) * up[i];
+    out[i] = bk::bf16_from_f32(h);
+}
+
+// (Lapilli, V100) Q8Cols matrix -> BF16 rows for the prompt path's cuBLAS products (tensor scale stays the alpha).
+__global__ void q8cols_to_bf16_kernel(const uint8_t* __restrict__ codes, int64_t rows, int64_t K,
+                                      const __half* __restrict__ scales, int64_t ld, uint16_t* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * K) return;
+    const int64_t r = i / K, k = i - r * K;
+    const float sc = __half2float(scales[(k / 32) * ld + r]);
+    out[i] = bk::bf16_from_f32((float) (int8_t) codes[i] * sc);
+}
+
 }  // namespace
+
 
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
                 float* out, void* stream, bool norm) {
@@ -340,6 +391,33 @@ void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mul
     if (rows <= 0) return;
     bk::launch_pdl(softcap_kernel, dim3(64, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, in, ld_in, n, mult, cap, out);
     check("softcap_rows");
+}
+
+void nvfp4_planes_to_q8cols(const uint8_t* planes, int64_t rows, int64_t K, uint8_t* codes_out, uint16_t* scales_out,
+                            int64_t ld, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 128 != 0 || ld < rows || rows % 128 != 0)
+        throw std::invalid_argument("museglimmer nvfp4_planes_to_q8cols: unsupported shape");
+    const int64_t n = rows * (K / 32);
+    nvfp4_planes_to_q8cols_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        planes, rows, K, codes_out, reinterpret_cast<__half*>(scales_out), ld);
+    check("nvfp4_planes_to_q8cols");
+}
+
+void swiglu_bf16(const float* gate, const float* up, void* out, int rows, int width, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    const int64_t n = (int64_t) rows * (int64_t) width;
+    swiglu_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        gate, up, static_cast<uint16_t*>(out), n);
+    check("swiglu_bf16");
+}
+
+void q8cols_to_bf16(const uint8_t* q8cols, int64_t rows, int64_t K, uint16_t* out, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 32 != 0) throw std::invalid_argument("museglimmer q8cols_to_bf16: unsupported shape");
+    const int64_t ld = (rows + 127) & ~int64_t(127);
+    const int64_t n = rows * K;
+    q8cols_to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        q8cols, rows, K, reinterpret_cast<const __half*>(q8cols + rows * K), ld, out);
+    check("q8cols_to_bf16");
 }
 
 }  // namespace basalt::models::museglimmer

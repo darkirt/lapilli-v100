@@ -3,6 +3,8 @@
 
 #include "basalt/vision/video.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::museglimmer {
 
 // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
@@ -22,12 +24,47 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
+    static const bool no_pair = []() {
+        const char* e = std::getenv("MUSE_NO_PAIR");
+        return e && e[0] && e[0] != '0';
+    }();
+    static const int64_t pair_minpos = []() {
+        const char* e = std::getenv("MUSE_PAIR_MINPOS");
+        return e && e[0] ? (int64_t) std::atoll(e) : (int64_t) 0;
+    }();
     int windows = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
+            // Full-chunk two-lane pipeline: two consecutive prompt chunks in their own row buffers, attention of one
+            // overlapping the G stream's GEMMs/dequant of the other without doubling per-chunk work.
+            if (!no_pair && !r.beside && !m_.cut().split() && at >= pair_minpos && sh_->prompt.pair_ready() &&
+                t0 + n < r.n_tokens && n >= 256) {
+                const int t1 = t0 + n;
+                const int64_t at2 = at + n;
+                const int n2 = (int) std::min<int64_t>(r.n_tokens - t1, (at2 / kChunk + 1) * kChunk - at2);
+                if (n2 >= 256 && ((at2 + n2 - 1) % kChunk) >= kRows) {
+                    try {
+                        sh_->prompt.chunk_pair(r.tokens + t0, n, at, r.tokens + t1, n2, at2, caches_, ps);
+                        if (ds_) sh_->prompt.draft_commit_pair(*ds_, n, at, n2, at2, ps);
+                    } catch (const std::exception& e) {
+                        return {model::Status::Error, std::string("museglimmer: the prompt pair: ") + e.what()};
+                    }
+                    if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+                    if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt pair failed"};
+                    hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t1);
+                    hist_.insert(hist_.end(), r.tokens + t1, r.tokens + t1 + n2);
+                    head_rows_ = 0;
+                    t0 += n + n2;
+                    if (r.progress) {
+                        cudaStreamSynchronize(stream_);
+                        r.progress(t0);
+                    }
+                    continue;
+                }
+            }
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);

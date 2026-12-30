@@ -2,6 +2,7 @@
 #include "models/museglimmer/vision/encoder.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "models/museglimmer/vision/kernels.hpp"
@@ -111,7 +112,7 @@ struct ImageEncoder::Impl {
         r.fc1w = (uint16_t*) take((uint64_t) F * W * 2);
         r.x = (float*) take((uint64_t) n * W * 4);
         r.big1_bytes = std::max({(uint64_t) 3 * n * W * 2, (uint64_t) n * kPatchRow * 4, (uint64_t) m * E * 4,
-                                 (uint64_t) m * 4 * W * 2});
+                                 (uint64_t) m * 4 * W * 2, (uint64_t) W * (uint64_t) F * 2});
         r.big1 = take(r.big1_bytes);
         r.big2_bytes = std::max({(uint64_t) n * W * 4, (uint64_t) m * P * 4});
         r.big2 = take(r.big2_bytes);
@@ -468,7 +469,23 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         planned = rows;
     };
     // dst[rows][w_rows] = the MXFP8 matrix w [w_rows][K] against the planes r.act of `rows` rows
-    auto mx8 = [&](const uint8_t* w, int w_rows, int K, int rows, float* dst) {
+    const bool volta = basalt::volta::card();
+    // Scratch for the Volta MXFP8 fallback: weights decode into fc1w (free during attention; F >= 3W on Muse) or big2
+    // (free during qkv), activations into hb (free during attention/after the fc1 product), and out/down weights into
+    // big1 (q/k/v are dead after the attention kernel, before the out product).
+    uint16_t* const mx_act = reinterpret_cast<uint16_t*>(r.hb);
+    uint16_t* const mx_qkv_w = ((size_t) F * (size_t) W * 2u >= (size_t) 3 * (size_t) W * (size_t) W * 2u)
+                                   ? reinterpret_cast<uint16_t*>(r.fc1w)
+                                   : reinterpret_cast<uint16_t*>(r.big2);
+    uint16_t* const mx_od_w = reinterpret_cast<uint16_t*>(r.big1);
+    auto mx8 = [&](const uint8_t* w, int w_rows, int K, int rows, float* dst, uint16_t* wf16, uint16_t* af16) {
+        if (!ok) return;
+        if (volta) {
+            launch_mxfp8_weights_f16(w, w_rows, K, wf16, s);
+            launch_mxfp8_act_f16(reinterpret_cast<const uint8_t*>(r.act), rows, K, af16, s);
+            ok = linear(af16, wf16, dst, rows, K, w_rows, CUDA_R_16F, CUDA_R_16F, 1.f);
+            return;
+        }
         plan_rows(rows);
         mx::Product p;
         p.base = w;
@@ -530,7 +547,7 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         for (int r0 = 0; r0 < n; r0 += kChunk) {
             const int rc = std::min(kChunk, n - r0);
             launch_ln_mx8(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.act, s);
-            mx8(L + m.ls.qkv, 3 * W, W, rc, r.cbuf);
+            mx8(L + m.ls.qkv, 3 * W, W, rc, r.cbuf, mx_qkv_w, mx_act);
             launch_qkv(r.cbuf, F32(m.ls.qkv_b), r.order, r.inv, gw, r0, rc, n, H, q, k, v, s);
         }
         if (g.full[(size_t) l]) launch_attention(q, k, v, r.blocks + n_win, n_full, n, H, att, s);
@@ -538,17 +555,24 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         for (int r0 = 0; r0 < n; r0 += kChunk) {
             const int rc = std::min(kChunk, n - r0);
             launch_mx8(att + (size_t) r0 * W, nullptr, false, rc, W, W, r.act, s);
-            mx8(L + m.ls.out, W, W, rc, r.cbuf);
+            mx8(L + m.ls.out, W, W, rc, r.cbuf, mx_od_w, mx_act);
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.out_b), rc, W, s);
         }
-        // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2
-        launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
+        // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2. On Volta the
+        // fc1 weights and rows take fp16 (the BF16 cuBLAS path runs on the slow bf16x9 magma kernel there).
+        if (volta) launch_nvfp4_f16(L + m.ls.up, F, W, r.fc1w, s);
+        else launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
         for (int r0 = 0; ok && r0 < n; r0 += kChunk) {
             const int rc = std::min(kChunk, n - r0);
-            launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
-            if (!linear(r.hb, r.fc1w, r.cbuf, rc, W, F, CUDA_R_16BF, CUDA_R_16BF, m.up_scale[(size_t) l])) break;
+            if (volta) {
+                launch_ln_f16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
+                if (!linear(r.hb, r.fc1w, r.cbuf, rc, W, F, CUDA_R_16F, CUDA_R_16F, m.up_scale[(size_t) l])) break;
+            } else {
+                launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
+                if (!linear(r.hb, r.fc1w, r.cbuf, rc, W, F, CUDA_R_16BF, CUDA_R_16BF, m.up_scale[(size_t) l])) break;
+            }
             launch_mx8(r.cbuf, F32(m.ls.up_b), true, rc, F, F, r.act, s);
-            mx8(L + m.ls.down, W, F, rc, r.cbuf);
+            mx8(L + m.ls.down, W, F, rc, r.cbuf, mx_od_w, mx_act);
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.down_b), rc, W, s);
         }
         cudaEventRecord(m.freed[bi], s);

@@ -29,7 +29,7 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
         launch_pdl(candidate_pairs_kernel<false>, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
-                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale);
+                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale, TreeRace{});
         launch_pdl(candidate_walk_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
                    conf, draw, u_scale, c_scale);
     } else {
@@ -60,9 +60,10 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
                                       const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
                                       const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
                                       DraftTree* __restrict__ out, const float* __restrict__ u_scale,
-                                      const float* __restrict__ c_scale) {
+                                      const float* __restrict__ c_scale, TreeRace race) {
     extern __shared__ float ph[];   // [rank]
     __shared__ float edge_s[64];
+    __shared__ float race_w[64];
     __shared__ float best_score[32];
     __shared__ int best_index[32];
     __shared__ float pool_score[32 * 64];
@@ -124,14 +125,41 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
             }
             const float lse = (isfinite(m) && z > 0.0f) ? m + logf(z) : 0.0f;
             const int base_idx = node_idx * top;
-            for (int k = 0; k < top; ++k) {
-                const int32_t cand = __float_as_int(row[2 + 2 * k]);
-                if (cand >= 0 && isfinite(edge_s[k])) {
-                    pool_score[base_idx + k] = expand_base + (edge_s[k] - lse);
-                    pool_tok[base_idx + k] = cand;
-                    pool_active[base_idx + k] = 1;
-                } else {
-                    pool_active[base_idx + k] = 0;
+            if (race.beta > 0.0f) {
+                float mw = -INFINITY;
+                for (int k = 0; k < top; ++k) {
+                    const int32_t cand = __float_as_int(row[2 + 2 * k]);
+                    race_w[k] = (cand >= 0 && isfinite(edge_s[k]))
+                                    ? tree_race_weight(race.seed, race.counter, p, cand, race.beta,
+                                                       race.q_scale * (edge_s[k] - lse))
+                                    : -INFINITY;
+                    if (isfinite(race_w[k]) && race_w[k] > mw) mw = race_w[k];
+                }
+                float zr = 0.0f;
+                if (isfinite(mw))
+                    for (int k = 0; k < top; ++k)
+                        if (isfinite(race_w[k])) zr += expf(race_w[k] - mw);
+                const float lz = (isfinite(mw) && zr > 0.0f) ? mw + logf(zr) : 0.0f;
+                for (int k = 0; k < top; ++k) {
+                    const int32_t cand = __float_as_int(row[2 + 2 * k]);
+                    if (cand >= 0 && isfinite(race_w[k]) && isfinite(lz)) {
+                        pool_score[base_idx + k] = expand_base + (race_w[k] - lz);
+                        pool_tok[base_idx + k] = cand;
+                        pool_active[base_idx + k] = 1;
+                    } else {
+                        pool_active[base_idx + k] = 0;
+                    }
+                }
+            } else {
+                for (int k = 0; k < top; ++k) {
+                    const int32_t cand = __float_as_int(row[2 + 2 * k]);
+                    if (cand >= 0 && isfinite(edge_s[k])) {
+                        pool_score[base_idx + k] = expand_base + (edge_s[k] - lse);
+                        pool_tok[base_idx + k] = cand;
+                        pool_active[base_idx + k] = 1;
+                    } else {
+                        pool_active[base_idx + k] = 0;
+                    }
                 }
             }
         }
@@ -314,20 +342,21 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
 
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale, const float* c_scale, float* pairs) {
+                    const float* u_scale, const float* c_scale, float* pairs, const TreeRace* race) {
     if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
         std::exit(1);
     }
+    const TreeRace rv = race != nullptr ? *race : TreeRace{};
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && max_depth > 0 && max_depth <= 65535) {   // the depths are the pair launch's grid height
         launch_pdl(candidate_pairs_kernel<true>, dim3((unsigned) top, (unsigned) max_depth), dim3((unsigned) (std::min(top, 32) * 32)), 0,
-                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale);
+                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale, rv);
         launch_pdl(candidate_tree_pairs_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, max_depth,
                    n_nodes, out, (const float*) pairs);
     } else {
         candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor,
-                                                                               max_depth, n_nodes, out, u_scale, c_scale);
+                                                                               max_depth, n_nodes, out, u_scale, c_scale, rv);
     }
     check("candidate_tree");
 }

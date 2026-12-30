@@ -162,6 +162,11 @@ void CheckpointDeferral::release() {
 }
 
 bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
+    static const bool sync_copy = []() {
+        const char* e = std::getenv("BASALT_CKD_SYNC");
+        return e && e[0] == '1';
+    }();
+    if (sync_copy) return true;   // save()/restore() fall back to the direct copy; no device spare is held
     if (bytes <= cap_ || !bytes) return true;
     if (dst_ && !finish(error)) return false;
     release();

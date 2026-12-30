@@ -199,15 +199,16 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
     const Split sp = split_of(a.pos[r], sh.window);
+    const int nchunks = a.fmm.chunks > 0 ? a.fmm.chunks : sp.chunks;
     const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
     const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
     float pv[kMaxChunks];
 #pragma unroll
-    for (int c = 0; c < kMaxChunks; ++c) pv[c] = c < sp.chunks ? part[(size_t) c * hd + d] : 0.f;
+    for (int c = 0; c < kMaxChunks; ++c) pv[c] = c < nchunks ? part[(size_t) c * hd + d] : 0.f;
     float m = -INFINITY;
-    if (d < kMaxChunks && d < sp.chunks) {
+    if (d < kMaxChunks && d < nchunks) {
         const float2 v = *reinterpret_cast<const float2*>(ml + 2 * d);
         m = v.x;
         ls[d] = v.y;
@@ -220,19 +221,38 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     M = wmax[0];
 #pragma unroll
     for (int w = 1; w < kHeadDim / 32; ++w) M = fmaxf(M, wmax[w]);
-    if (d < kMaxChunks && d < sp.chunks) wt[d] = expf(m - M);
+    if (d < kMaxChunks && d < nchunks) wt[d] = expf(m - M);
     __syncthreads();
     if (d == 0) {
         float L = 0.f;
-        for (int c = 0; c < sp.chunks; ++c) L += ls[c] * wt[c];
+        for (int c = 0; c < nchunks; ++c) L += ls[c] * wt[c];
         inv_l = 1.0f / L;
     }
     __syncthreads();
     float A = 0.f;
 #pragma unroll
     for (int c = 0; c < kMaxChunks; ++c)
-        if (c < sp.chunks) A += pv[c] * wt[c];
+        if (c < nchunks) A += pv[c] * wt[c];
     const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
+    if (a.out_suh) {
+        // Fast-affine out projection: preserve the old bf16 round-trip into the next product's input prep, then do
+        // its Hadamard/scale and per-128-block amax in this same block. Layouts match stq_dense_in_amax_kernel.
+        const uint16_t ob = bk::bf16_from_f32(o);
+        const float of = bk::f32_from_bf16(ob);
+        const float sv = __half2float(__ushort_as_half(a.out_suh[(size_t) head * kHeadDim + d]));
+        const float v = stq_detail::fwht128(of * sv, fwht_sm, d);
+        const size_t K = (size_t) sh.n_head * (size_t) kHeadDim;
+        a.out_raw[(size_t) r * K + (size_t) head * kHeadDim + (size_t) d] = v;
+        float mx = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+        if (lane == 0) wmax[d >> 5] = mx;
+        __syncthreads();
+        if (d == 0)
+            a.out_amax[(size_t) head * (size_t) rows + (size_t) r] =
+                fmaxf(fmaxf(wmax[0], wmax[1]), fmaxf(wmax[2], wmax[3]));
+        return;
+    }
     if (a.stq_suh) {
         const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * hd + d]));
         const float v = stq_detail::fwht128(o * sv, fwht_sm, d);
@@ -305,7 +325,17 @@ void attn_decode(const Attn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(a.sh);
     cudaStream_t st = (cudaStream_t) stream;
-    attn_chunks(a, rows, st);
+    const bool fmm = a.sh.window == 0 && a.kv_type == KvType::N4 && a.fmm.mu && a.fmm.vmean && a.fmm.trace &&
+                     a.fmm.chunks > 0 && a.kv.at.n == 0 && a.fmm.page_limit > 1;
+    if (fmm) {
+        const SegKv& c = a.kv.c[0];
+        fmm_pages_build(c, a.kv_type, a.sh.n_kv, a.sh.hd, const_cast<uint16_t*>(a.fmm.mu),
+                        const_cast<uint16_t*>(a.fmm.vmean), const_cast<float*>(a.fmm.trace), 0, a.fmm.page_limit, st,
+                        a.pos, a.tree, rows, a.fmm.local);
+        attn_fmm_chunks(a, rows, st);
+    } else {
+        attn_chunks(a, rows, st);
+    }
     bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(kHeadDim), 0, st, a, rows);
     check("attn_merge");
 }

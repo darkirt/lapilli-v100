@@ -29,6 +29,11 @@ enum class Format {
              // K block, [K / 32][q8_cols_ld(rows)] (the planes prefill::q8 reads: a prompt's products use the same matrix), K a
              // multiple of kQ8ColsK. The window's rows are rounded to int8 (32 values a scale), the products on dp4a, the scales
              // as for F8 (`scale` or `row_scales`); no SwiGLU, no workspace
+    Nvfp4Direct,  // (Lapilli, V100) an NVFP4_PLANES matrix transcoded once into the direct HMMA.884 layout of
+             // nvfp4_planes_to_direct (rows a multiple of 8, K a multiple of 512): codes and UE4M3 scales in the same
+             // size as the planes; Store/Add/AddBf16 epilogues, scale/row_scales as for F8
+    F16Direct,   // (Lapilli, V100) a BF16 [rows][K] matrix transcoded once into FP16 in the direct HMMA.884 layout of
+             // bf16_to_f16_direct (same bytes; rows a multiple of 8, K a multiple of 512); Store epilogue
 };
 
 /// (Lapilli, V100) Format::Q8Cols: the K a product reads at a time, and the stride of its scales.
@@ -36,6 +41,19 @@ constexpr int kQ8ColsK = 128;
 inline int64_t q8_cols_ld(int64_t rows) { return (rows + 127) & ~int64_t(127); }
 /// The bytes of a [rows x K] matrix: its codes, then its scales.
 inline int64_t q8_cols_bytes(int64_t rows, int64_t K) { return rows * K + K / 32 * q8_cols_ld(rows) * 2; }
+
+/// (Lapilli, V100) Format::Nvfp4Direct: the bytes of a [rows x K] matrix are the same as its NVFP4 planes
+/// (codes rows*K/2, then UE4M3 scales rows*K/16).
+inline int64_t nvfp4_direct_bytes(int64_t rows, int64_t K) { return rows * K / 2 + rows * K / 16; }
+/// Transcode NVFP4 planes [rows][K] (rows % 128 == 0, K % 64 == 0) into that layout (rows % 8 == 0, K % 512 == 0).
+void nvfp4_planes_to_direct(const void* planes, int64_t rows, int64_t K, void* out, void* stream);
+/// The matrix's values from the direct layout as bf16 rows [rows][K] (the prompt path's transient operand, exact as to_bf16).
+void nvfp4_direct_to_bf16(const void* direct, int64_t rows, int64_t K, uint16_t* out, void* stream);
+
+/// (Lapilli, V100) Format::F16Direct: the bytes of a [rows x K] matrix are the same as its BF16 rows (rows*K*2).
+inline int64_t f16_direct_bytes(int64_t rows, int64_t K) { return rows * K * 2; }
+/// Transcode BF16 [rows][K] (rows % 8 == 0, K % 512 == 0) into that layout.
+void bf16_to_f16_direct(const void* bf16, int64_t rows, int64_t K, void* out, void* stream);
 
 /// Q8_0 blocks (rows x K, ggml's 34-byte blocks) into Q8 planes, the same bytes, `planes` distinct from `blocks`.
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream);
@@ -104,5 +122,8 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
 
 /// The smallest multiple of K a call in format f can take (its kernels' narrowest chunk).
 int k_chunk(Format f);
+
+/// (Lapilli, V100) Reserve the scratch for on-the-fly NVFP4->Q8Cols conversion in window products.
+void prepare_v70_nvfp4_scratch(std::size_t bytes);
 
 }  // namespace basalt::kernels::wgemm

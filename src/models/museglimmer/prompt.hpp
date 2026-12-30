@@ -41,6 +41,12 @@ public:
     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
                int l1 = -1);
+    /// Two consecutive prompt chunks in the full-chunk two-lane Volta pipeline: chunk A (earlier positions) and chunk B
+    /// (later positions), each up to kChunk rows, run in their own row buffers with the two lanes' attention streams
+    /// overlapping the G stream's GEMMs/dequant without doubling the per-chunk work. Requires pair_ready().
+    bool pair_ready() const;
+    void chunk_pair(const int32_t* ta, int na, int64_t pa, const int32_t* tb, int nb, int64_t pb,
+                    const std::vector<SegKv>& caches, cudaStream_t st);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
@@ -56,11 +62,14 @@ public:
     /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
     /// block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
     /// On a split's later card the tap's packed rows go to the main card's path (taps_to) and its block runs there, in j order.
-    void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
+    void drafter_tap(int j, const float* x, int rows, cudaStream_t st, int row_off = 0);
     /// [split] A later card's taps: into the main card's activation buffer on `main_st`.
     void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
+    /// A chunk pair's lane A/B tap sums (dacc_ / dacc2_) into a session's drafter rings.
+    void draft_commit_from(DraftState& ds, int rows, int64_t pos0, const float* dacc, cudaStream_t st);
+    void draft_commit_pair(DraftState& ds, int na, int64_t pa, int nb, int64_t pb, cudaStream_t st);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input
@@ -74,8 +83,31 @@ public:
 
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
-    void project_tap(int j, int rows, cudaStream_t st);
+    void project_tap(int j, int rows, cudaStream_t st, int row_off = 0);
+    void project_tap_into(int j, int rows, cudaStream_t st, void* dact, float* dacc, float* scratch);
+    void forward_pair(int na, int nb, int64_t pa, int64_t pb, const int32_t* posa, const int32_t* posb,
+                      const std::vector<SegKv>& caches, cudaStream_t st);
     size_t stage_bytes_ = 0;
+    struct FmmLayer {
+        uint16_t* mu = nullptr;
+        uint16_t* vmean = nullptr;
+        float* trace = nullptr;
+        const void* k = nullptr;
+        const void* v = nullptr;
+        int covered = 0;   // full pages [0, covered) are current
+    };
+    std::vector<FmmLayer> fmm_layers_;   // per layer (global layers use their slot)
+    std::vector<int> fmm_slot_;          // layer -> dense slot among global layers
+    float* fmm_mass_ = nullptr;
+    uint16_t* fmm_sel_ = nullptr;
+    int* fmm_sel_cnt_ = nullptr;
+    int fmm_max_pages_ = 0;
+    bool fmm_ready_ = false;
+    bool fmm_disabled_ = false;
+    void fmm_init(const MuseGlimmerModel& m);
+    void fmm_prepare(int l, const SegKv& cache, int rows, int64_t pos0, FmmPrompt& out, cudaStream_t st);
+    void fmm_free();
+    static bool fmm_env_on();
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
@@ -85,10 +117,15 @@ private:
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
+    int32_t* io_h2_ = nullptr;         // pinned: the second chunk of a pair
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
+    int32_t* io2_ = nullptr;           // device: the second chunk of a pair
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]
     float *qg_ = nullptr, *qp_ = nullptr, *att_ = nullptr;      // [C][qgkv rows], [C][n_head hd] x 2
+    // The second full-chunk lane's row buffers (Volta STQ prompt pair pipeline).
+    float *x2_ = nullptr, *tmp2_ = nullptr, *mlp2_ = nullptr;
+    float *qg2_ = nullptr, *qp2_ = nullptr, *att2_ = nullptr;
     void* a4_ = nullptr;                                        // a product's FP4 input [C][max(n_embd, qd)]
     float* gs_ = nullptr;                                       // and its token scales [C]
     void* a4d_ = nullptr;                                       // the SwiGLU as the down product's FP4 input [C][n_ff]
@@ -99,6 +136,11 @@ private:
     int32_t* plan_ = nullptr;                                   // the rows as one matrix: bounds {0, rows}, then its block offsets [2]
     int plan_rows_ = 0;                                         // the rows plan_ holds (0: not written since the carve)
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
+    StqPromptScratch stq_lane_;                                 // half-chunk scratch for the two-lane Volta prompt pipeline
+    cudaStream_t lane_st_[2] = {};                              // the two lanes' attention streams (high priority)
+    std::vector<cudaEvent_t> lane_ev_;                          // [2 lanes][2 phases][layer]
+    bool lanes_ok_ = false;
+    bool lanes_enable_ = false;
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
@@ -109,6 +151,7 @@ private:
     void* blas_ws_ = nullptr;
     float* zero_ = nullptr;                                     // the products' beta
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
+    float* dacc2_ = nullptr;                                    // the pair pipeline's second chunk
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)

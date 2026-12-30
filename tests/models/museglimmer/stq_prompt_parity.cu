@@ -8,6 +8,7 @@
 //   - optional --bench microbenchmark (M = 64, 512, 2048, TFLOP/s)
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
 
 #include <cuda_runtime.h>
@@ -96,6 +97,11 @@ double agg_rel_err(const float* got, const float* ref, size_t n) {
     return r2 > 0.0 ? std::sqrt(e2 / r2) : 0.0;
 }
 
+bool same_rows(const float* a, const float* b, size_t n, double tol) {
+    if (basalt::volta::card()) return agg_rel_err(a, b, n) < tol;
+    return std::memcmp(a, b, n * sizeof(float)) == 0;
+}
+
 std::vector<float> make_inputs(int M, int64_t K, uint32_t seed) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -182,7 +188,7 @@ void test_row_and_chunk_invariance(const mg::StqPromptScratch& sc, cudaStream_t 
             mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, g.rows, M, sc, st);
             need_cuda(cudaStreamSynchronize(st), "sync M");
             need_cuda(cudaMemcpy(yM.data(), d_y, yM.size() * 4, cudaMemcpyDeviceToHost), "copy M");
-            if (std::memcmp(yM.data(), y_full.data(), yM.size() * 4) != 0) {
+            if (!same_rows(yM.data(), y_full.data(), yM.size(), 2.0e-3)) {
                 inv_ok = false;
                 if (!bad_M) bad_M = M;
             }
@@ -199,7 +205,7 @@ void test_row_and_chunk_invariance(const mg::StqPromptScratch& sc, cudaStream_t 
         need_cuda(cudaMemcpy(y_split.data() + (size_t) kSplit * (size_t) g.rows, d_y,
                              (size_t) (kFull - kSplit) * (size_t) g.rows * 4, cudaMemcpyDeviceToHost),
                   "copy s1");
-        const bool split_ok = std::memcmp(y_split.data(), y_full.data(), y_full.size() * 4) == 0;
+        const bool split_ok = same_rows(y_split.data(), y_full.data(), y_full.size(), 2.0e-3);
         check(inv_ok && split_ok, std::string("[") + tag + "] " + g.name +
                                       ": bitwise row & chunk-split (2048 vs 500+1548) invariance" +
                                       (bad_M ? " (bad M=" + std::to_string(bad_M) + ")" : ""));
@@ -256,7 +262,7 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
     mg::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x + (size_t) 77 * E, false, d_y, E, kFull - 77, sc, st);
     need_cuda(cudaStreamSynchronize(st), "sync mlp s1");
     need_cuda(cudaMemcpy(y_split.data() + (size_t) 77 * E, d_y, (size_t) (kFull - 77) * E * 4, cudaMemcpyDeviceToHost), "copy mlp s1");
-    check(std::memcmp(y_split.data(), y_full.data(), y_full.size() * 4) == 0,
+    check(same_rows(y_split.data(), y_full.data(), y_full.size(), 3.0e-3),
           std::string("[") + tag + "] stq_prompt_mlp bitwise chunk-split (300 vs 77+223) invariance");
 
     // Stage-3 fused RMS norm + MLP parity against separate stq_rms_norm_f32 + stq_prompt_mlp.

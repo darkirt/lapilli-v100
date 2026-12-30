@@ -89,6 +89,9 @@ struct SamplerParams {
     const float* q_p = nullptr;
     int q_n = 0;
     int n_drawn = 0;
+    // Fixed-randomness exponential-race pick (Zero Entropy Speculation): a tree window's target rows draw with the
+    // same per-(draw, token) Philox uniforms the drafter used to build the tree. Off: the ordinary categorical draw.
+    bool race_pick = false;
 };
 
 // Rows of different requests can go in one wide-path call (`row_seeds`, `row_counters`) when each is a plain sampled row and
@@ -99,13 +102,14 @@ inline bool sampler_rows_batchable(const SamplerParams& p) {
     return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f && p.logit_bias == nullptr &&
            p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 && p.drafts == nullptr && p.q_ids == nullptr &&
            p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts && p.xtc_prob <= 0.0f && p.row_offsets == nullptr &&
-           p.row_seeds == nullptr && p.row_counters == nullptr;
+           p.row_seeds == nullptr && p.row_counters == nullptr && !p.race_pick;
 }
 inline bool sampler_rows_share(const SamplerParams& a, const SamplerParams& b) {
     return a.top_k == b.top_k && a.top_p == b.top_p && a.min_p == b.min_p && a.temperature == b.temperature &&
            a.min_keep == b.min_keep && a.tfs_z == b.tfs_z && a.typical_p == b.typical_p && a.top_a == b.top_a &&
            a.xtc_prob == b.xtc_prob && a.xtc_thresh == b.xtc_thresh && a.dyna_low == b.dyna_low && a.dyna_high == b.dyna_high &&
-           a.dyna_exp == b.dyna_exp && a.smooth_factor == b.smooth_factor && a.smooth_curve == b.smooth_curve;
+           a.dyna_exp == b.dyna_exp && a.smooth_factor == b.smooth_factor && a.smooth_curve == b.smooth_curve &&
+           a.race_pick == b.race_pick;
 }
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.

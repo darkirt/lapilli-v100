@@ -62,9 +62,16 @@ struct StqMat {
     int64_t rows = 0, K = 0;
     int rate_n = 0;
     uint64_t bytes = 0;
-    const uint8_t* trellis() const { return blob; }
-    const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
-    const uint16_t* svh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128 + 2 * (uint64_t) K); }
+    // (experiment) fast block-affine transcode of the STQ inner matrix: codes block-major [K/128][rows][row_bytes],
+    // fp16 scales per 64 K values [K/64][rows], and copies of the original suh/svh vectors. Null until transcoded.
+    const uint8_t* fast_codes = nullptr;
+    const uint16_t* fast_scales = nullptr;
+    const uint16_t* fast_suh = nullptr;
+    const uint16_t* fast_svh = nullptr;
+    int fast_bits = 0;   ///< 3 or 4
+    const uint8_t* trellis() const { return fast_codes ? fast_codes : blob; }
+    const uint16_t* suh() const { return fast_suh ? fast_suh : (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
+    const uint16_t* svh() const { return fast_svh ? fast_svh : (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128 + 2 * (uint64_t) K); }
 };
 
 struct Pack {

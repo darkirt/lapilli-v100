@@ -159,6 +159,17 @@ __device__ __forceinline__ float tree_edge(int p, float us, float lp, float cs, 
 #endif
 }
 
+// Zero Entropy Speculation edge log-weight: beta * log U / q, with U = Philox(seed, counter + depth, token) and q
+// the candidate's normalized conditional draft probability (exp(logq)).
+__device__ __forceinline__ float tree_race_weight(uint64_t seed, uint64_t counter, int p, int32_t tok, float beta,
+                                                  float logq) {
+    if (!isfinite(logq)) return -INFINITY;
+    const float q = expf(logq);
+    if (!(q > 0.0f) || !isfinite(q)) return -INFINITY;
+    const float u = philox_race_uniform(seed, counter + (uint64_t) p, (uint32_t) tok);
+    return beta * __logf(u) / q;
+}
+
 // The walk's selector dots for every predecessor it could take, all at once: block (k', p) takes the predecessor
 // row p - 1's candidate k' (the anchor at p = 0), warp k candidate k of row p; pairs[p][k'][k] (unset where either
 // is missing). For a tree the block also normalizes the row's edge scores, so the tree walk can read
@@ -167,7 +178,7 @@ template <bool Tree>
 __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
                                        const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
                                        const int32_t* __restrict__ anchor, float* __restrict__ pairs, SelectorRows sel,
-                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
+                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale, TreeRace race) {
     pdl_wait();
     const int kp = blockIdx.x, p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
     if (p == 0 && kp > 0) return;
@@ -212,10 +223,39 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
         float z = 0.0f;
         for (int k = 0; k < top; ++k) z += __shfl_sync(0xffffffffu, k < 32 ? t[0] : t[1], k & 31);   // in candidate order
         const float lse = (isfinite(m) && z > 0.0f) ? m + logf(z) : 0.0f;
+        if (race.beta > 0.0f) {
+            float w[2] = {-INFINITY, -INFINITY};
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int k = lane + 32 * j;
-            if (k < top) out[k] = isfinite(e[j]) ? e[j] - lse : -INFINITY;
+            for (int j = 0; j < 2; ++j) {
+                const int k = lane + 32 * j;
+                if (k < top && isfinite(e[j])) {
+                    const int32_t cand = __float_as_int(row[2 + 2 * k]);
+                    if (cand >= 0)
+                        w[j] = tree_race_weight(race.seed, race.counter, p, cand, race.beta,
+                                                race.q_scale * (e[j] - lse));
+                }
+            }
+            float mw = fmaxf(w[0], w[1]);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mw = fmaxf(mw, __shfl_xor_sync(0xffffffffu, mw, o));
+            float zr = 0.0f;
+            if (isfinite(mw))
+                for (int j = 0; j < 2; ++j)
+                    if (isfinite(w[j])) zr += expf(w[j] - mw);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) zr += __shfl_xor_sync(0xffffffffu, zr, o);
+            const float lz = (isfinite(mw) && zr > 0.0f) ? mw + logf(zr) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int k = lane + 32 * j;
+                if (k < top) out[k] = (isfinite(w[j]) && isfinite(lz)) ? w[j] - lz : -INFINITY;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int k = lane + 32 * j;
+                if (k < top) out[k] = isfinite(e[j]) ? e[j] - lse : -INFINITY;
+            }
         }
     }
 }

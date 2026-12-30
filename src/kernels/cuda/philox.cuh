@@ -15,6 +15,7 @@ enum PhiloxPurpose : uint32_t {
     kPhiloxDraft = 1,        // a drafter's drawn draft (counter: the draft's position)
     kPhiloxKeep = 2,         // the keep test of a drawn draft (counter: the row's draw index)
     kPhiloxXtc = 3,          // the xtc drop test (counter: the row's draw index)
+    kPhiloxRace = 4,         // a token's uniform in the exponential-race sampler (counter: draw index, token key)
 };
 
 __device__ __forceinline__ void philox4x32_round(uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3, uint32_t k0,
@@ -39,6 +40,17 @@ __device__ __forceinline__ float philox_uniform(uint64_t seed, uint64_t counter,
     }
     // 24 bits of mantissa, so the value is uniform in [0,1) with no rounding to 1.0
     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+
+// A token's uniform in (0, 1) for the fixed-randomness exponential-race sampler (Zero Entropy Speculation):
+// independent per output draw and per vocabulary token. The token id occupies the high half of the counter; draw
+// counters stay below 2^32. Both the sampler and the draft-tree scoring use this exact function.
+__device__ __forceinline__ float philox_race_uniform(uint64_t seed, uint64_t counter, uint32_t token) {
+    const uint64_t ctr = (counter & 0xffffffffULL) | ((uint64_t) token << 32);
+    uint32_t c0 = (uint32_t) ctr, c1 = (uint32_t) (ctr >> 32), c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
+    for (int i = 0; i < 10; ++i) philox4x32_round(c0, c1, c2, c3, (uint32_t) i, kPhiloxRace);
+    // 24 bits, strictly inside (0, 1): the midpoint of each bin avoids both log(0) and a doubled first bin
+    return ((float) (c0 >> 8) + 0.5f) * (1.0f / 16777216.0f);
 }
 
 }  // namespace basalt::kernels

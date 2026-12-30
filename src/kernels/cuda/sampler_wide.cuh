@@ -49,6 +49,7 @@ struct WideRow {
     int cut, below;          // the first entry meeting top_p, the first under min_p's threshold (k: none)
     int n_keep, pick, qpos;  // the kept prefix, the first entry the draw meets, the query's place (INT_MAX: none)
     int dpos;                // the drafted token's place in the kept prefix (INT_MAX: none)
+    unsigned long long race; // fixed-randomness exponential-race winner key (high: ordered score, low: ~index)
     int qpos_arr[kWideMaxQ]; // each proposal token's place in the kept prefix (-1: absent)
 };
 
@@ -63,6 +64,14 @@ __device__ __forceinline__ unsigned wide_key(float x) {
 __device__ __forceinline__ float wide_value(unsigned key) {
     const unsigned asc = ~key;
     return __uint_as_float((asc & 0x80000000u) ? (asc & 0x7fffffffu) : ~asc);
+}
+
+// Ascending order-preserving float key (larger value -> larger key; -inf/NaN -> 0), for the race winner.
+__device__ __forceinline__ unsigned wide_asc_key(float x) {
+    if (!(x > __int_as_float(0xff800000))) return 0u;
+    unsigned u = __float_as_uint(x);
+    if (x == 0.0f) u = 0u;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
 /// Each row's penalised logits as sort keys, and their ids: grid (blocks of 4,096 logits, rows), the penalties and the
@@ -83,6 +92,7 @@ sampler_wide_keys_kernel(const float* __restrict__ logits, int n_vocab, const in
         st[t].pick = INT_MAX;
         st[t].qpos = INT_MAX;
         st[t].dpos = INT_MAX;
+        st[t].race = 0ULL;
     }
     if (blockIdx.x == 0 && threadIdx.x < kWideMaxQ) st[t].qpos_arr[threadIdx.x] = -1;
     const int* hrow = history ? history + (size_t) t * history_len : nullptr;
@@ -215,11 +225,28 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
         }
         return;
     }
-    const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * r.total2;
-    double cum = pre[(size_t) t * kWideChunks + c];
-    for (int i = lo; i < hi; ++i) {
-        cum += er[i];
-        if (thr < cum) { atomicMin(&r.pick, i); break; }
+    if (p.race_pick && p.n_drawn == 0) {
+        const double inv_t = p.temperature > 0.0f ? (double) (1.0f / p.temperature) : 0.0;
+        const uint64_t cnt = row_counter(p, t), seed = row_seed(p, t);
+        const int* irow = ids + (size_t) t * n_vocab;
+        unsigned long long best = 0ULL;
+        for (int i = lo; i < hi; ++i) {
+            const float x = wide_value(kr[i]);
+            if (!(x > __int_as_float(0xff800000))) continue;
+            const float u = philox_race_uniform(seed, cnt, (uint32_t) irow[i]);
+            const double score = (double) (float) ((double) x * inv_t) - ::log(-::log((double) u));
+            const unsigned long long key = ((unsigned long long) wide_asc_key((float) score) << 32) |
+                                           (unsigned long long) (0xffffffffu - (uint32_t) i);
+            if (key > best) best = key;
+        }
+        if (best != 0ULL) atomicMax(&r.race, best);
+    } else {
+        const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * r.total2;
+        double cum = pre[(size_t) t * kWideChunks + c];
+        for (int i = lo; i < hi; ++i) {
+            cum += er[i];
+            if (thr < cum) { atomicMin(&r.pick, i); break; }
+        }
     }
     if (query != nullptr && t < nq) {
         const int q = query[t];
@@ -252,7 +279,11 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
     const float ninf = __int_as_float(0xff800000);
     const WideRow& r = st[t];
     const bool live = wide_value(kr[0]) > ninf;   // else no selectable logit: the sentinel, id 0
-    const int pi = r.pick < r.n_keep ? r.pick : (r.n_keep > 0 ? r.n_keep - 1 : 0);
+    int pi = r.pick < r.n_keep ? r.pick : (r.n_keep > 0 ? r.n_keep - 1 : 0);
+    if (p.race_pick && p.n_drawn == 0 && r.race != 0ULL) {
+        const int rp = (int) (0xffffffffu - (uint32_t) r.race);
+        if (rp >= 0 && rp < r.n_keep) pi = rp;
+    }
     int pick_id = live && wide_value(kr[pi]) > ninf ? ids[(size_t) t * n_vocab + pi] : 0;
     if (live && t < p.n_drawn && r.n_keep > 0 && r.total2 > 0.0 &&
         p.drafts != nullptr && p.q_ids != nullptr && p.q_p != nullptr) {

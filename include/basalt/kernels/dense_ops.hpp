@@ -192,13 +192,24 @@ struct DraftTree {
     int32_t n_nodes;      // total nodes in [1, 32]
 };
 
+/// Fixed-randomness exponential-race edge scoring (Zero Entropy Speculation): each candidate's conditional draft
+/// probability q over its parent's candidates becomes weight U(seed, counter + depth, token)^beta / q; the tree sums
+/// the normalized log weights. beta <= 0 keeps the ordinary log-probability tree.
+struct TreeRace {
+    uint64_t seed = 0;
+    uint64_t counter = 0;
+    float beta = 0.0f;
+    float q_scale = 1.0f;   // rescales the normalized candidate log-probabilities (to the target temperature)
+};
+
 /// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 64) and depth scales.
 /// `pairs` (device, candidate_path_pair_floats(max_depth, top), or null): scratch for every candidate pair's selector
 /// dot, all computed at once; the tree is then built from them in a few microseconds instead of one block computing
 /// each node's dots as it expands it. The same tree either way, bit for bit.
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
+                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
+                    const TreeRace* race = nullptr);
 
 /// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
 /// in a single kernel launch.

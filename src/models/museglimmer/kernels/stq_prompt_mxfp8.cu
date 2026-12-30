@@ -8,6 +8,8 @@
 #include "stq_prompt_internal.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/volta_card.hpp"
+#include "basalt/kernels/volta_compat.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -44,12 +46,22 @@ void check_cuda_mx(const char* what) {
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
+#ifdef BASALT_VOLTA_ASM
+    uint32_t r[4] = {};
+    basalt::volta::ldsm<4, false>(r, addr);
+    r0 = r[0]; r1 = r[1]; r2 = r[2]; r3 = r[3];
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+#endif
 }
 
 __device__ __forceinline__ void cp_async_ca_4(void* dst, const void* src) {
+#ifdef BASALT_VOLTA_ASM
+    basalt::volta::cp_async<4>((unsigned) __cvta_generic_to_shared(dst), src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_u32(dst)), "l"(src));
+#endif
 }
 
 __device__ __forceinline__ int sw128(int row, int byte) { return row * kMxBK + (byte ^ ((row & 7) << 4)); }
@@ -57,6 +69,10 @@ __device__ __forceinline__ int sw128(int row, int byte) { return row * kMxBK + (
 template<int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#ifdef BASALT_VOLTA_ASM
+    // Blackwell block-scaled MXFP8 MMA; never launched on Volta (stq_prompt_mode() returns Fp16).
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+#else
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -64,6 +80,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif
 }
 
 __device__ __forceinline__ void ue8m0_from_amax(float amax, uint8_t& sb, float& inv) {
@@ -619,7 +636,10 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
 
 }  // namespace
 
-void stq_prompt_mxfp8_prepare_device() { ensure_mxfp8_smem(); }
+void stq_prompt_mxfp8_prepare_device() {
+    if (basalt::volta::card()) return;
+    ensure_mxfp8_smem();
+}
 
 void stq_prompt_mxfp8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
                            const StqPromptScratch& sc, cudaStream_t st) {

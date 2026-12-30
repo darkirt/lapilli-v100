@@ -16,17 +16,42 @@ struct StqDenseMat {
     const uint16_t* svh = nullptr;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
+    /// Fast block-affine transcode: direct-HMMA QS4 layout [rows/8][K/512][4][32 lanes][16/12 bytes], fp16 scales [K/128][rows]
+    const uint8_t* fast_codes = nullptr;
+    const uint16_t* fast_scales = nullptr;
+    int fast_bits = 0;   ///< 3 or 4 when fast_codes is set
 };
 
+/// Bytes of a fast block-affine transcode (codes + scales + the copied suh[K]/svh[rows] vectors, 256-byte aligned sections).
+uint64_t stq_affine_bytes(int64_t rows, int64_t K, int bits);
+/// Layout offsets in the transcode buffer.
+struct StqAffineLayout {
+    uint64_t codes = 0, scales = 0, suh = 0, svh = 0, bytes = 0;
+};
+StqAffineLayout stq_affine_layout(int64_t rows, int64_t K, int bits);
+/// Transcode one STQ matrix into a preallocated fast buffer, using the prompt path's FP16 strip buffer as temporary.
+/// Runs on `stream`; the old STQ blob stays untouched. Copies suh/svh into the fast buffer as well.
+void stq_affine_transcode(const StqDenseMat& src, uint8_t* dst_base, int bits, void* stream);
+/// Decode one fast strip [row0,row0+rows) x K into row-major natural-K FP16 (used by the prompt path).
+void stq_affine_dequant_strip(const uint8_t* codes, const uint16_t* scales, int64_t rows_total, int64_t K, int bits,
+                              int row0, int rows, void* out_fp16, void* stream);
+/// Encode one natural-K FP16 strip into a fast transcode buffer (used at load time).
+void stq_affine_encode_strip(const void* src_fp16, int row0, int rows_strip, int K, int bits, int rows_total,
+                             void* codes, void* scales, void* stream);
 /// Carved device scratch for dense STQ decode calls of up to R rows.
 struct StqDecodeScratch {
     uint16_t* act_hi = nullptr;   ///< tile-major [2][K/16][R][16] fp16 (mma B-fragment order per 16-input tile)
     float* act_inv = nullptr;     ///< coalesced [2][K/128][R] fp32 per-128-block inverse scales
-    float* inner_u = nullptr;     ///< [2][R][max(F, QG)] fp32 pre-Hadamard inner product
+    float* act_gscale = nullptr;  ///< [2][R] fp32 per-token global inverse scales (Volta WMMA path)
+    float* inner_u = nullptr;     ///< [4][R][max(F, QG)] fp32 pre-Hadamard inner product / split-K partials
     int max_rows = 0;
     int64_t max_k = 0;
     int64_t max_out = 0;
 };
+
+/// Decode-window affine product for T in 1..16 (global-scale input layout, output [T][m.rows] floats).
+void stq_affine_rows(const StqDenseMat& m, int T, const StqDecodeScratch& sc, float* out, const void* hi,
+                     const float* inv, int ksplit, void* stream);
 
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
@@ -89,6 +114,12 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
 void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDecodeScratch& sc,
                             void* stream);
 
+/// (Lapilli, V100) Fast-affine decode after a fused producer populated sc.inner_u with the [T][m.K] FP32 raw Hadamard
+/// values and sc.act_inv with the [m.K/128][T] block amax: runs the global-scale pass, affine rows, and output
+/// Hadamard into y.
+void stq_dense_gemm_prepped_affine(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDecodeScratch& sc,
+                                   void* stream);
+
 // ---- Prompt kernels (M = 1..kChunk, fused on-the-fly PAIR1 decode + row-invariant FP16 tensor-core GEMM) -------------
 
 /// Row-wise RMS norm in FP32 (same 1024-thread reduction order as ffn_end): out[r][i] = rms(x[r]) * w[i].
@@ -113,5 +144,8 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
 void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
                          const float* norm_w, float eps, float* y, int64_t ld_y, int M, const StqPromptScratch& sc,
                          void* stream);
+
+/// Reserve the Volta cuBLAS prompt path's one-time weight/output buffers before KV pool sizing (idempotent).
+bool stq_prompt_volta_preallocate();
 
 }  // namespace basalt::models::museglimmer

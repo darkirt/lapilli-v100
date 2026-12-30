@@ -2,6 +2,8 @@
 // calls on a window's rows.
 #include "models/museglimmer/session_internal.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::museglimmer {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
@@ -46,6 +48,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
+    const bool tree_race = ds_->tree_race;
+    ds_->tree_race = false;
     const bk::DraftTree& tr = *ds_->tree_h;
     if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
@@ -77,24 +81,83 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         return true;
     }
     head_rows_ = N;
-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
+    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots, tree_race);
     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
     }
-    // the kept path: path[k] the node at depth k, out[k] the pick after it
+    // MZE (Monotone Zero Entropy Speculation, opt-in): the kept path is the longest tree path whose every edge is at
+    // least as probable under the target as that row's fixed-randomness draw. The kept-list filters are prefixes of the
+    // sorted logits, so p(child) >= p(draw) is simply logits[parent][child] >= logits[parent][draw] (the target rows are
+    // the scaled/softcapped logits, monotone in the raw ones).
+    bool mze = false;
+    if (tree_race && r.logits == nullptr) {
+        const char* mz = std::getenv("MUSE_MZE");
+        if (!(mz != nullptr && mz[0] == '0')) {
+            const bk::SamplerParams& q = sampling_;
+            mze = !q.greedy && q.temperature > 0.0f && q.logit_bias == nullptr && q.allow_mask == nullptr &&
+                  q.penalty_last_n <= 0 && q.xtc_prob <= 0.0f && q.tfs_z <= 0.0f && q.typical_p <= 0.0f && q.top_a <= 0.0f &&
+                  q.dyna_low == q.dyna_high && q.smooth_factor <= 0.0f;
+        }
+    }
     TreeCompact tc;
     int32_t out[kTreeNodes];
     int L = 0;
-    for (int cur = 0;;) {
-        tc.path[L] = cur;
-        out[L++] = p[cur];
-        int next = -1;
-        for (int c = cur + 1; c < N && next < 0; ++c)
-            if (par[c] == cur && tok[c] == p[cur]) next = c;
-        if (next < 0) break;
-        cur = next;
+    if (mze) {
+        for (int t = 0; t < N; ++t)
+            cudaMemcpyAsync(mze_h_ + t, logits_ + (size_t) t * V + p[t], 4, cudaMemcpyDeviceToHost, stream_);
+        for (int c = 1; c < N; ++c)
+            cudaMemcpyAsync(mze_h_ + N + (c - 1), logits_ + (size_t) par[c] * V + tok[c], 4, cudaMemcpyDeviceToHost,
+                            stream_);
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            res = {model::Status::Error, "museglimmer: the MZE logits gather failed"};
+            return true;
+        }
+        bool cert[kTreeNodes] = {};
+        float certp[kTreeNodes] = {};
+        cert[0] = true;
+        int best_u = 0, best_depth = 0;
+        float best_p = 0.0f;
+        for (int u = 0; u < N; ++u) {
+            if (!cert[u]) continue;
+            const float zlog = mze_h_[u];
+            if (dep[u] > best_depth || (dep[u] == best_depth && certp[u] > best_p)) {
+                best_u = u;
+                best_depth = dep[u];
+                best_p = certp[u];
+            }
+            for (int c = u + 1; c < N; ++c) {
+                if (par[c] != u) continue;
+                const float clog = mze_h_[N + (c - 1)];
+                if (clog >= zlog) {
+                    cert[c] = true;
+                    certp[c] = certp[u] + clog;
+                }
+            }
+        }
+        int rev[kTreeNodes];
+        int np = 0;
+        for (int u = best_u;; u = par[u]) {
+            rev[np++] = u;
+            if (u == 0) break;
+        }
+        L = np;
+        for (int k = 0; k < L; ++k) tc.path[k] = rev[L - 1 - k];
+        for (int k = 0; k + 1 < L; ++k) out[k] = tok[tc.path[k + 1]];
+        out[L - 1] = p[best_u];
+    } else {
+        // the kept path: path[k] the node at depth k, out[k] the pick after it
+        for (int cur = 0;;) {
+            tc.path[L] = cur;
+            out[L++] = p[cur];
+            int next = -1;
+            for (int c = cur + 1; c < N && next < 0; ++c)
+                if (par[c] == cur && tok[c] == p[cur]) next = c;
+            if (next < 0) break;
+            cur = next;
+        }
     }
+
     tc.len = L;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);

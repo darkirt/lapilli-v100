@@ -2,16 +2,24 @@
 // global layers' cells, the KV pool's growth and trim.
 #include "models/museglimmer/session_internal.hpp"
 
+#include <cstring>
+
 namespace basalt::models::museglimmer {
 
+namespace {
+// RunningState's head for a Muse Glimmer checkpoint: [pos, valid draft-context rows below pos].
+constexpr size_t kRunHead = 2 * sizeof(int64_t);
+}  // namespace
+
 size_t Session::running_bytes() const {
-    size_t n = 0;
+    size_t n = kRunHead;
     for (int c = 0; c < m_.cut().cards(); ++c)   // a card's rings in one range
         for (int l = m_.cut().begin(c); l < m_.cut().end(c); ++l)
             if (g_.swa[(size_t) l]) {
                 n += (size_t) g_.window * (size_t) caches_[(size_t) l].cs;
                 break;
             }
+    if (m_.has_drafter()) n += (size_t) draft_ring_bytes(m_.drafter().g);
     return n;
 }
 
@@ -22,6 +30,23 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
     st.peer_regions.clear();
     st.further.clear();
+    // The drafter's sliding-window rings travel with the target's SWA rings, so a cached or parked conversation resumes
+    // with the drafter's full context. The head carries how many rows below `pos` of the drafter ring are valid.
+    if (save) {
+        int64_t h[2] = {pos, 0};
+        if (ds_) {
+            const DraftGeometry& dg = m_.drafter().g;
+            if (pos >= ds_->from && pos <= ds_->end) {
+                const int64_t future = std::max<int64_t>(0, ds_->end - pos);
+                const int64_t v = std::min<int64_t>({(int64_t) dg.window, std::max<int64_t>(0, pos - ds_->from),
+                                                     std::max<int64_t>(0, ds_->cells - future)});
+                h[1] = v;
+            }
+        }
+        st.head.insert(st.head.end(), reinterpret_cast<const uint8_t*>(h), reinterpret_cast<const uint8_t*>(h) + sizeof(h));
+    } else {
+        st.head.insert(st.head.end(), kRunHead, 0);
+    }
     for (int card = 0; card < m_.cut().cards(); ++card) {
         // a later card's rings: the first one's in peer_regions, the rest's in further
         std::vector<core::DeviceRegion> regions;
@@ -59,14 +84,46 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
             st.further.push_back(std::move(later));
         }
     }
+    if (ds_) {   // the drafter's full ring travels in the same state: one contiguous region per key and value layer
+        const DraftGeometry& dg = m_.drafter().g;
+        const size_t bytes = (size_t) ds_->cells * (size_t) dg.n_kv * (size_t) dg.hd * 2;
+        for (int l = 0; l < dg.layers; ++l) {
+            st.regions.push_back({reinterpret_cast<uint8_t*>(ds_->dk[(size_t) l]), bytes});
+            st.regions.push_back({reinterpret_cast<uint8_t*>(ds_->dv[(size_t) l]), bytes});
+        }
+    }
     st.stream = stream_;
     return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     stale_ = false;
-    draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
+    if (head != nullptr) {
+        int64_t h[2] = {};
+        std::memcpy(h, head, sizeof(h));
+        if (ds_ && h[0] == pos && h[1] >= 0 && h[1] <= (int64_t) m_.drafter().g.window && h[1] <= pos) {
+            ds_->from = pos - h[1];
+            ds_->end = pos;
+        } else {
+            draft_reset(pos);
+        }
+        return {};
+    }
+    // No serialized head (a direct caller): keep a live session's own prefix when its contiguous window is intact.
+    bool keep = false;
+    int64_t first = pos;
+    if (ds_ && pos >= ds_->from && pos <= ds_->end) {
+        const int64_t window = m_.drafter().g.window;
+        first = std::max(ds_->from, pos - window);
+        if (first <= pos && ds_->end - first <= ds_->cells) keep = true;
+    }
+    if (keep) {
+        ds_->from = first;
+        ds_->end = pos;
+    } else {
+        draft_reset(pos);
+    }
     return {};
 }
 

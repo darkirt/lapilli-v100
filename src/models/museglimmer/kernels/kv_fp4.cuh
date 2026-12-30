@@ -7,6 +7,8 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include "basalt/kernels/volta_compat.cuh"
+
 #include <cstdint>
 
 namespace basalt::models::museglimmer {
@@ -37,10 +39,35 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
     return m | ((__float_as_uint(v) >> 31) << 3);
 }
 
+#ifdef BASALT_VOLTA_ASM
+__device__ __forceinline__ __half kv4_e2m1_half(uint32_t code) {
+    const uint32_t m = code & 7u;
+    float v = m == 0u ? 0.f : m == 1u ? 0.5f : m == 2u ? 1.f : m == 3u ? 1.5f :
+              m == 4u ? 2.f : m == 5u ? 3.f : m == 6u ? 4.f : 6.f;
+    if (code & 8u) v = -v;
+    return __float2half_rn(v);
+}
+__device__ __forceinline__ uint32_t kv4_mul_pair(uint32_t byte, __half2 sc) {
+    const __half2 h = __halves2half2(kv4_e2m1_half(byte & 0xfu), kv4_e2m1_half((byte >> 4) & 0xfu));
+    const __half2 o = __hmul2(h, sc);
+    return *reinterpret_cast<const uint32_t*>(&o);
+}
+#endif
+
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
+#ifdef BASALT_VOLTA_ASM
+    const __half2 sc = __halves2half2(__ushort_as_half(sh), __ushort_as_half(sh));
+    uint4 out;
+    out.x = kv4_mul_pair(codes & 0xffu, sc);
+    out.y = kv4_mul_pair((codes >> 8) & 0xffu, sc);
+    out.z = kv4_mul_pair((codes >> 16) & 0xffu, sc);
+    out.w = kv4_mul_pair((codes >> 24) & 0xffu, sc);
+    (void) sc2;
+    return out;
+#else
     uint4 out;
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -58,6 +85,7 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
     return out;
+#endif
 }
 
 }  // namespace basalt::models::museglimmer

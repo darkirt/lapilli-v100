@@ -17,6 +17,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
@@ -32,7 +33,8 @@ namespace basalt::models::museglimmer {
 
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
-    const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
+    const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 or F16Direct [4 E / group][E]: the convolutions' kernel projections
+    bool conv_direct = false;                            ///< (Lapilli, V100) conv_a/conv_f hold Format::F16Direct
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
 };
@@ -65,6 +67,7 @@ struct DraftScratch {
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
     void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
+    float *gu_gate = nullptr, *gu_up = nullptr;   ///< (Lapilli, V100) Q8Cols SwiGLU's two fp32 products [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
@@ -98,6 +101,7 @@ struct DraftState {
     kernels::DraftTree* tree_h = nullptr;
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
+    bool tree_race = false;          ///< the tree used the fixed-randomness exponential-race target draw
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
 };
 
@@ -127,6 +131,8 @@ struct DraftOps {
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
     void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
+    float* gu_gate = nullptr;   // (Lapilli, V100) Q8Cols SwiGLU: gate product [R][ff]
+    float* gu_up = nullptr;     //                            up product [R][ff]
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -153,12 +159,12 @@ struct DraftOps {
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const int64_t dyn = ld_dyn();
-            c.fmt = kernels::wgemm::Format::Bf16;
+            c.fmt = L.conv_direct ? kernels::wgemm::Format::F16Direct : kernels::wgemm::Format::Bf16;
             c.K = g.n_embd;
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
-            c.fmt = kernels::wgemm::Format::Nvfp4;
+            c.fmt = m.direct4 ? kernels::wgemm::Format::Nvfp4Direct : m.q8cols ? kernels::wgemm::Format::Q8Cols : kernels::wgemm::Format::Nvfp4;
             c.K = m.K;
             c.m[0] = mat(m, y, m.rows);
         }
@@ -167,7 +173,7 @@ struct DraftOps {
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.fmt = L.q.direct4 ? kernels::wgemm::Format::Nvfp4Direct : L.q.q8cols ? kernels::wgemm::Format::Q8Cols : kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
         c.m[0] = mat(L.q, q, L.q.rows);
         c.m[1] = mat(L.k, k, L.k.rows);
@@ -178,6 +184,17 @@ struct DraftOps {
     void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
+        if (L.gate.direct4 || L.gate.q8cols || basalt::volta::card()) {   // (Lapilli, V100) Q8Cols/NVFP4-v70 have no SwiGLU epilogue: two products + swiglu_bf16
+            c.fmt = L.gate.direct4 ? kernels::wgemm::Format::Nvfp4Direct : L.gate.q8cols ? kernels::wgemm::Format::Q8Cols : kernels::wgemm::Format::Nvfp4;
+            c.K = g.n_embd;
+            c.n = 1;
+            c.m[0] = mat(L.gate, gu_gate, L.gate.rows);
+            run(c, a, R);
+            c.m[0] = mat(L.up, gu_up, L.up.rows);
+            run(c, a, R);
+            swiglu_bf16(gu_gate, gu_up, hbuf, R, (int) L.gate.rows, s);
+            return;
+        }
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
         c.m[0] = mat(L.gate, nullptr, L.gate.rows);
@@ -190,7 +207,7 @@ struct DraftOps {
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.fmt = L.k.direct4 ? kernels::wgemm::Format::Nvfp4Direct : L.k.q8cols ? kernels::wgemm::Format::Q8Cols : kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
         c.m[0] = mat(L.k, k, L.k.rows);
         c.m[1] = mat(L.v, v, L.v.rows);
@@ -230,6 +247,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
     s.act = a((size_t) B * std::max(E, qd) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
+    s.gu_gate = f(B * d.n_ff), s.gu_up = f(B * d.n_ff);
     s.sel = f(B * d.rank);
     s.lp = f(kRows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));

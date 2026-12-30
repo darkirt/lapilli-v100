@@ -6,6 +6,9 @@
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
+#include <cmath>
+#include <cstdlib>
+
 namespace basalt::models::museglimmer {
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
@@ -28,6 +31,33 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const int B = dg.block, E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     const bool tree = count == 1 && !m_.cut().split();
+    // Zero Entropy Speculation: for a stochastic solo request whose fixed-randomness target draw is the exponential
+    // race, build the tree with the transformed draft weights U(seed, next counter + depth, token)^beta / q. Greedy
+    // requests keep the ordinary log-probability tree.
+    bk::TreeRace race;
+    bool race_target = false;
+    if (tree) {
+        const char* ze = std::getenv("MUSE_ZE");
+        const bool ze_on = !(ze != nullptr && ze[0] == '0');
+        const char* mz = std::getenv("MUSE_MZE");
+        const bool mze_on = !(mz != nullptr && mz[0] == '0');   // default: MZE for eligible stochastic requests
+        const bk::SamplerParams& sp = sampling_;
+        const bool sampling_ok = !sp.greedy && sp.temperature > 0.0f && sp.logit_bias == nullptr && sp.allow_mask == nullptr &&
+                                 sp.penalty_last_n <= 0 && sp.xtc_prob <= 0.0f && sp.tfs_z <= 0.0f && sp.typical_p <= 0.0f &&
+                                 sp.top_a <= 0.0f && sp.dyna_low == sp.dyna_high && sp.smooth_factor <= 0.0f;
+        if (ze_on && sampling_ok && draw_pos_ >= 0 && pos[0] >= draw_pos_) {
+            const char* b = std::getenv("MUSE_ZE_BETA");
+            float beta = b != nullptr ? std::strtof(b, nullptr) : 0.25f;
+            if (std::isfinite(beta) && beta > 0.0f) {
+                race.seed = sampling_.seed;
+                race.counter = sampling_.counter + (uint64_t) (pos[0] - draw_pos_);
+                race.beta = mze_on ? 0.0f : beta;   // MZE builds the ordinary tree, the race only verifies it
+                // The greedy tree scale is 1/kTreeTemp (0.6); ZE's draft q must be the temperature-scaled distribution.
+                race.q_scale = kTreeTemp / sampling_.temperature;
+                race_target = true;
+            }
+        }
+    }
     struct Block {
         int slot, drafts, row;
     };
@@ -38,6 +68,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         DraftState& ds = *x.ds_;
         ds.pending = 0;
         ds.tree_ready = false;
+        ds.tree_race = false;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
         if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
@@ -88,7 +119,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
+            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h, d.gu_gate, d.gu_up};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
@@ -126,7 +157,9 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             if (tree) {
                 // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
-                                   std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
+                                   std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs,
+                                   race.beta > 0.0f ? &race : nullptr);
+                ds.tree_race = race_target;
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
             } else {
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,

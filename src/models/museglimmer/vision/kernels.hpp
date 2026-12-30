@@ -25,9 +25,18 @@ void launch_embed(const float* e, const int32_t* order, const float* table, int 
 void launch_ln_mx8(const float* x, const float* w, const float* b, int rows, int W, float eps, void* act, cudaStream_t s);
 /// LayerNorm of `rows` rows of x as bf16 rows of W.
 void launch_ln_bf16(const float* x, const float* w, const float* b, int rows, int W, float eps, uint16_t* y, cudaStream_t s);
+/// (Lapilli, V100) LayerNorm of `rows` rows of x as fp16 rows of W.
+void launch_ln_f16(const float* x, const float* w, const float* b, int rows, int W, float eps, uint16_t* y, cudaStream_t s);
 
 /// `rows` fp32 rows of `cols` (ld apart) rounded into MXFP8 planes of `rows` rows, optionally after + bias and the erf GELU.
 void launch_mx8(const float* x, const float* bias, bool gelu, int rows, int cols, int ld, void* act, cudaStream_t s);
+
+/// (Lapilli, V100) An MXFP8 weights matrix [rows][K] (block_mxfp8 rows [rows][K / 128], 4 UE8M0 scales + 128 E4M3 codes
+/// each) decoded to row-major fp16 [rows][K].
+void launch_mxfp8_weights_f16(const uint8_t* blocks, int rows, int K, uint16_t* y, cudaStream_t s);
+/// (Lapilli, V100) MXFP8 activation planes [rows][K] (E4M3 codes [rows][K], then UE8M0 scales [rows][K / 32] at the
+/// 16-byte aligned scale offset) decoded to row-major fp16 [rows][K].
+void launch_mxfp8_act_f16(const uint8_t* act, int rows, int K, uint16_t* y, cudaStream_t s);
 
 /// g [rows][3W] (q, k, v of window-order rows r0 .. r0 + rows) + bias, q and k turned by the 2D rotary positions of their
 /// patches (pair i with i + 48 of each head: i < 24 by (column + 1) inv[i], else by (row + 1) inv[i - 24]), into the fp16
@@ -50,6 +59,8 @@ void launch_bias_residual(float* x, const float* g, const float* bias, int rows,
 /// An NVFP4_PLANES matrix [rows][K] (codes, then the tiled UE4M3 scales) as bf16 rows: code x block scale, exact in bf16
 /// (the tensor scale is left to the product).
 void launch_nvfp4_bf16(const uint8_t* planes, int rows, int K, uint16_t* y, cudaStream_t s);
+/// (Lapilli, V100) The same as `launch_nvfp4_bf16` into fp16 rows (exact for the fp16 range; the tensor scale stays).
+void launch_nvfp4_f16(const uint8_t* planes, int rows, int K, uint16_t* y, cudaStream_t s);
 
 /// The window-order rows of x LayerNormed (fp32 w, b), each pool x pool square of the gh x gw patch grid averaged in fp32
 /// (vLLM's _pool_video_features; pool 1: none), and the pooled grid shuffled 2 x 2: merged row (bi, bj) of its cells,

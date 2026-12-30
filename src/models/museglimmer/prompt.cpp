@@ -6,6 +6,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/museglimmer/model.hpp"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -41,10 +43,13 @@ struct PromptPath::Carve {
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
+    // On Volta the STQ prompt path's attention reads the caches directly and never uses the old Blackwell stage planes;
+    // without them tmp/mlp need just C*E floats, and the FP4 activation buffers are unused by STQ layers.
+    const bool stq_volta = has_stq && !mx8 && basalt::volta::card();
     io_ = c.take<int32_t>(2 * C);
     // The two projection outputs are dead during attention. Size their storage
     // for one pair of expanded key and value planes, shared by every layer.
-    const size_t plane = std::max(C * E, ((size_t) stage_cells * kd + 1) / 2);
+    const size_t plane = stq_volta ? C * E : std::max(C * E, ((size_t) stage_cells * kd + 1) / 2);
     stage_bytes_ = plane * sizeof(float);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
@@ -54,8 +59,24 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     qp_ = c.take<float>(C * qd);
     const size_t qp_bytes = c.at - qp_at;
     qg_ = c.take<float>(C * (2 * qd + 2 * kd));
-    att_ = c.take<float>(C * qd);
+    if (stq_volta) {
+        att_ = qp_;   // the Volta attention writes its output over the same row's query (disjoint head tiles)
+    } else {
+        att_ = c.take<float>(C * qd);
+    }
     const size_t attn_pool_bytes = c.at - qp_at;
+    io2_ = nullptr;
+    x2_ = tmp2_ = mlp2_ = qp2_ = qg2_ = att2_ = nullptr;
+    static const bool no_pair = []() {
+        const char* e = std::getenv("MUSE_NO_PAIR");
+        return e && e[0] && e[0] != '0';
+    }();
+    if (has_stq && !mx8 && !no_pair) {   // the full-chunk two-lane Volta STQ prompt pipeline's second chunk
+        io2_ = c.take<int32_t>(2 * C);
+        x2_ = c.take<float>(C * E), tmp2_ = c.take<float>(C * E), mlp2_ = c.take<float>(C * E);
+        qp2_ = c.take<float>(C * qd), qg2_ = c.take<float>(C * (2 * qd + 2 * kd));
+        att2_ = stq_volta ? qp2_ : c.take<float>(C * qd);
+    }
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
     if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
@@ -63,41 +84,54 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         h16_ = c.take<uint16_t>(C * F);
         plan_ = c.take<int32_t>(4);
         plan_rows_ = 0;
-    } else {
+    } else if (!has_stq) {
         a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
         gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     }
     if (has_stq) {
         const int64_t max_e = (int64_t) std::max(E, qd);
-        const size_t hi_in_one = C * (size_t) max_e * sizeof(uint16_t);
-        const size_t hi_in_all = 2u * hi_in_one;
-        const size_t hi_down_off = (hi_in_all + 255) & ~(size_t) 255;
-        const size_t hi_down_bytes = C * F * sizeof(uint16_t);
-        if (hi_in_one <= qp_bytes && hi_down_off + hi_down_bytes <= attn_pool_bytes) {
-            stq_.max_rows = (int) C;
-            stq_.max_e = max_e;
-            stq_.max_f = (int64_t) F;
-            stq_.hi_in = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at) : nullptr;
-            stq_.hi_down = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + hi_down_off) : nullptr;
-            stq_.attn_pool_bytes = qp_bytes;
-            stq_.mlp_pool_bytes = attn_pool_bytes;
-            stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
-            stq_.inv_down = c.take<float>(C * (F / 128));
-            stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
+        if (stq_volta) {
+            // One standalone scratch of C rows serves both the single-chunk forward and the two pair lanes.
+            uint8_t* pl = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
+            stq_lane_ = StqPromptScratch{};
+            stq_prompt_scratch_init(stq_lane_, pl, (int) C, max_e, (int64_t) F);
+            stq_ = stq_lane_;
         } else {
-            uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
-            stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
+            const size_t hi_in_one = C * (size_t) max_e * sizeof(uint16_t);
+            const size_t hi_in_all = 2u * hi_in_one;
+            const size_t hi_down_off = (hi_in_all + 255) & ~(size_t) 255;
+            const size_t hi_down_bytes = C * F * sizeof(uint16_t);
+            if (hi_in_one <= qp_bytes && hi_down_off + hi_down_bytes <= attn_pool_bytes) {
+                stq_.max_rows = (int) C;
+                stq_.max_e = max_e;
+                stq_.max_f = (int64_t) F;
+                stq_.hi_in = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at) : nullptr;
+                stq_.hi_down = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + hi_down_off) : nullptr;
+                stq_.attn_pool_bytes = qp_bytes;
+                stq_.mlp_pool_bytes = attn_pool_bytes;
+                stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
+                stq_.inv_down = c.take<float>(C * (F / 128));
+                stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
+            } else {
+                uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
+                stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
+            }
+            uint8_t* pl = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
+            stq_lane_ = StqPromptScratch{};
+            stq_prompt_scratch_init(stq_lane_, pl, (int) C, max_e, (int64_t) F);
         }
     } else {
         stq_ = StqPromptScratch{};
+        stq_lane_ = StqPromptScratch{};
     }
-    wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
+    wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dacc2_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
         wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
         blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
         zero_ = c.take<float>(1);
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        dacc2_ = has_stq && !mx8 && !no_pair ? c.take<float>(C * E) : nullptr;
     }
 }
 
@@ -108,14 +142,167 @@ uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_
     return c.at;
 }
 
+bool PromptPath::fmm_env_on() {
+    const char* e = std::getenv("MUSE_FMM");
+    return !(e && e[0] == '0');
+}
+
+void PromptPath::fmm_free() {
+    for (auto& L : fmm_layers_) {
+        if (L.mu) cudaFree(L.mu);
+        if (L.vmean) cudaFree(L.vmean);
+        if (L.trace) cudaFree(L.trace);
+    }
+    fmm_layers_.clear();
+    if (fmm_mass_) cudaFree(fmm_mass_);
+    fmm_mass_ = nullptr;
+    if (fmm_sel_) cudaFree(fmm_sel_);
+    fmm_sel_ = nullptr;
+    if (fmm_sel_cnt_) cudaFree(fmm_sel_cnt_);
+    fmm_sel_cnt_ = nullptr;
+    fmm_slot_.clear();
+    fmm_max_pages_ = 0;
+    fmm_ready_ = false;
+}
+
+void PromptPath::fmm_init(const MuseGlimmerModel& m) {
+    if (fmm_ready_ || fmm_disabled_) return;
+    if (!fmm_env_on() || !basalt::volta::card() || m.pack().mx8 || !m.pack().has_stq ||
+        m.cut().split() || main_) {
+        fmm_disabled_ = true;
+        return;
+    }
+    const Geometry& g = m.geo();
+    fmm_max_pages_ = (int) ((m.context() + 63) / 64);
+    if (fmm_max_pages_ <= 1) {
+        fmm_disabled_ = true;
+        return;
+    }
+    fmm_layers_.assign((size_t) g.n_layers, FmmLayer{});
+    fmm_slot_.assign((size_t) g.n_layers, -1);
+    bool ok = true;
+    int slot = 0;
+    const size_t elems = (size_t) fmm_max_pages_ * (size_t) g.n_kv * (size_t) g.hd;
+    for (int l = 0; l < g.n_layers && ok; ++l) {
+        if (g.swa[(size_t) l]) continue;
+        fmm_slot_[(size_t) l] = slot++;
+        FmmLayer& L = fmm_layers_[(size_t) l];
+        ok = cudaMalloc((void**) &L.mu, elems * sizeof(uint16_t)) == cudaSuccess &&
+             cudaMalloc((void**) &L.vmean, elems * sizeof(uint16_t)) == cudaSuccess &&
+             cudaMalloc((void**) &L.trace, (size_t) fmm_max_pages_ * (size_t) g.n_kv * sizeof(float)) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+    }
+    const size_t rowgroups = (kChunk + 7) / 8;
+    if (ok) {
+        ok = cudaMalloc((void**) &fmm_mass_, rowgroups * (size_t) g.n_kv * (size_t) fmm_max_pages_ * sizeof(float)) == cudaSuccess &&
+             cudaMalloc((void**) &fmm_sel_, rowgroups * (size_t) g.n_kv * 1024u * sizeof(uint16_t)) == cudaSuccess &&
+             cudaMalloc((void**) &fmm_sel_cnt_, rowgroups * (size_t) g.n_kv * sizeof(int)) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+    }
+    if (!ok) {
+        fmm_free();
+        fmm_disabled_ = true;
+        basalt::log::warn("basalt museglimmer", "long-prompt FMM page reader disabled: out of device memory");
+        return;
+    }
+    fmm_ready_ = true;
+    basalt::log::info("basalt museglimmer", "prompt FMM page reader: %d global layers, %d pages, %.1f MiB",
+                      slot, fmm_max_pages_,
+                      (double) (((size_t) slot * (2 * elems * sizeof(uint16_t) +
+                                  (size_t) fmm_max_pages_ * (size_t) g.n_kv * sizeof(float))) +
+                                rowgroups * (size_t) g.n_kv * (size_t) fmm_max_pages_ * sizeof(float) +
+                                rowgroups * (size_t) g.n_kv * 1024u * sizeof(uint16_t) +
+                                rowgroups * (size_t) g.n_kv * sizeof(int)) / 1048576.0);
+}
+
+void PromptPath::fmm_prepare(int l, const SegKv& cache, int rows, int64_t pos0, FmmPrompt& out, cudaStream_t st) {
+    out = FmmPrompt{};
+    if (!m_ || main_) return;
+    if (!fmm_ready_ && !fmm_disabled_) fmm_init(*m_);
+    if (!fmm_ready_ || fmm_disabled_) return;
+    const Geometry& g = m_->geo();
+    if (l < 0 || l >= g.n_layers || g.swa[(size_t) l]) return;
+    static const int early_exact = []() {
+        const char* e = std::getenv("MUSE_FMM_EARLY");
+        return e && e[0] ? std::atoi(e) : 131072;
+    }();
+    static const int late_min = []() {
+        const char* e = std::getenv("MUSE_FMM_MINPOS");
+        return e && e[0] ? std::atoi(e) : 16384;
+    }();
+    static const int top_early = []() {
+        const char* e = std::getenv("MUSE_FMM_TOP");
+        return e && e[0] ? std::atoi(e) : 1024;
+    }();
+    static const int top_late = []() {
+        const char* e = std::getenv("MUSE_FMM_TOP_LATE");
+        return e && e[0] ? std::atoi(e) : 256;
+    }();
+    static const int local = []() {
+        const char* e = std::getenv("MUSE_FMM_LOCAL");
+        return e && e[0] ? std::atoi(e) : 1024;
+    }();
+    static const float var_env = []() {
+        const char* e = std::getenv("MUSE_FMM_VAR");
+        return e && e[0] ? (float) std::atof(e) : 1.0f;
+    }();
+    static const float clamp_env = []() {
+        const char* e = std::getenv("MUSE_FMM_CLAMP");
+        return e && e[0] ? (float) std::atof(e) : 4.0f;
+    }();
+    const int min_pos = l < 27 ? early_exact : late_min;
+    if (pos0 + rows - 1 < min_pos) return;
+    int pages_needed = (int) ((pos0 + rows) / 64);
+    if (pages_needed > fmm_max_pages_) pages_needed = fmm_max_pages_;
+    if (pages_needed <= 1) return;
+    FmmLayer& L = fmm_layers_[(size_t) l];
+    if (L.k != cache.k || L.v != cache.v || pos0 < (int64_t) L.covered * 64) {
+        L.covered = 0;
+        L.k = cache.k;
+        L.v = cache.v;
+    }
+    if (L.covered < pages_needed) {
+        try {
+            fmm_pages_build(cache, m_->layer_kv_type(l), g.n_kv, g.hd, L.mu, L.vmean, L.trace,
+                            L.covered, pages_needed, st);
+        } catch (...) {
+            out = FmmPrompt{};
+            return;
+        }
+        L.covered = pages_needed;
+    }
+    out.mu = L.mu;
+    out.vmean = L.vmean;
+    out.trace = L.trace;
+    out.mass = fmm_mass_;
+    out.mass_stride = fmm_max_pages_;
+    const size_t rowgroups = (kChunk + 7) / 8;
+    (void) rowgroups;
+    out.sel = fmm_sel_;
+    out.sel_stride = 1024;
+    out.sel_cnt = fmm_sel_cnt_;
+    out.page_limit = pages_needed;
+    out.top_pages = l < 27 ? top_early : top_late;
+    out.min_pos = min_pos;
+    out.local = local;
+    out.var_gain = 0.5f * g.q_scale * g.q_scale / (float) g.hd * var_env;
+    out.var_clamp = clamp_env;
+}
+
 PromptPath::~PromptPath() {
+    fmm_free();
     for (cudaEvent_t e : {pace_[0], pace_[1]})
         if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : lane_ev_)
+        if (e) cudaEventDestroy(e);
+    for (cudaStream_t s : lane_st_)
+        if (s) cudaStreamDestroy(s);
     if (beside_) cudaStreamDestroy(beside_);
     if (staged_) cudaEventDestroy(staged_);
     for (cudaEvent_t e : {tap_sent_, tap_used_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
+    if (io_h2_) cudaFreeHost(io_h2_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (base_) cudaFree(base_);
@@ -125,6 +312,7 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
     const bool use_draft = m.has_drafter();
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
+        cudaMallocHost((void**) &io_h2_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -139,6 +327,17 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         cudaGetLastError();
         err = "cannot create the prompt path's stream";
         return false;
+    }
+    {
+        bool lok = basalt::volta::card();
+        for (int i = 0; i < 2 && lok; ++i)
+            if (cudaStreamCreateWithPriority(&lane_st_[i], cudaStreamNonBlocking, hi) != cudaSuccess) lok = false;
+        const int nl = m.geo().n_layers;
+        lane_ev_.assign((size_t) 4 * (size_t) nl, nullptr);
+        for (size_t i = 0; i < lane_ev_.size() && lok; ++i)
+            if (cudaEventCreateWithFlags(&lane_ev_[i], cudaEventDisableTiming) != cudaSuccess) lok = false;
+        if (!lok) cudaGetLastError();
+        lanes_ok_ = lok;
     }
     if (use_draft) {
         cublasHandle_t h = nullptr;
@@ -164,7 +363,13 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
         cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
     }
-    return unpark(err);
+    if (!unpark(err)) return false;
+    if (!stq_prompt_volta_preallocate()) {
+        err = "out of memory for the prompt path's Volta weight/output buffers";
+        return false;
+    }
+    fmm_init(m);
+    return true;
 }
 
 void PromptPath::park() {
@@ -172,6 +377,7 @@ void PromptPath::park() {
     cudaDeviceSynchronize();   // every chunk's stream has finished with them
     cudaFree(base_);
     base_ = nullptr;
+    fmm_free();
 }
 
 bool PromptPath::unpark(std::string& err) {
@@ -223,13 +429,22 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaEventRecord(staged_, st);
     embed_tokens(m, io_, rows, x_, st);
     const int32_t* pos = io_ + kChunk;
-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
+    lanes_enable_ = true;
+    try {
+        forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
+    } catch (...) {
+        lanes_enable_ = false;
+        throw;
+    }
+    lanes_enable_ = false;
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+    if (w.direct4) basalt::kernels::wgemm::nvfp4_direct_to_bf16(w.w, w.rows, w.K, wb_, st);
+    else if (w.q8cols) q8cols_to_bf16(w.w, w.rows, w.K, wb_, st);
+    else bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
@@ -258,6 +473,111 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
+    // (Lapilli, V100) Two-lane prompt pipeline: the chunk's rows split into an earlier half A and a later half B. Lane A
+    // runs ahead through the layers; lane B's attention at layer l waits A's layer-l KV and lags one layer, so the G
+    // stream's GEMMs/dequant of one half overlap the other half's attention kernels (two high-priority streams). All
+    // shared scratch, cuBLAS handles and weight buffers stay on G and are serialized; the two lanes use disjoint row
+    // slices of the chunk buffers and the separate stq scratch stq_lane_ (M <= kChunk/2).
+    static const bool no_lanes = std::getenv("MUSE_NO_LANES") != nullptr;
+    const bool fmm_on = fmm_env_on();
+    static const int64_t lane_min_pos = []() {
+        const char* e = std::getenv("MUSE_LANE_MINPOS");
+        return e && e[0] ? (int64_t) std::atoll(e) : (int64_t) 100000;
+    }();
+    if (!no_lanes && lanes_enable_ && lanes_ok_ && !paced && l0 == 0 && l1 >= g.n_layers && rows >= 256 && rows <= kChunk &&
+        pos0 + rows >= lane_min_pos &&
+        !mx8 && m.pack().has_stq && !main_ && !m.cut().split() && g.n_head / std::max(1, g.n_kv) == 16 && g.hd == kHeadDim) {
+        bool all_stq = true;
+        for (int l = 0; l < g.n_layers && all_stq; ++l) {
+            const LayerWeights& w = m.layer(l);
+            all_stq = w.stq_qgkv.blob && w.stq_o.blob && w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob;
+        }
+        if (all_stq) {
+            struct LaneCtx {
+                int off, n;
+                float *x, *tmp, *mlp, *qp, *qg, *att;
+                const int32_t* ppos;
+                int64_t p0;
+            };
+            const int ha = rows / 2, hb = rows - ha;
+            auto make_lane = [&](int off, int n) {
+                LaneCtx c{};
+                c.off = off; c.n = n;
+                c.x = x_ + (size_t) off * (size_t) E;
+                c.tmp = tmp_ + (size_t) off * (size_t) E;
+                c.mlp = mlp_ + (size_t) off * (size_t) E;
+                c.qp = qp_ + (size_t) off * (size_t) qd;
+                c.qg = qg_ + (size_t) off * (size_t) QG;
+                c.att = att_ + (size_t) off * (size_t) qd;
+                c.ppos = pos + off;
+                c.p0 = pos0 + off;
+                return c;
+            };
+            LaneCtx lanes[2] = {make_lane(0, ha), make_lane(ha, hb)};
+            const int L = g.n_layers;
+            auto EV = [&](int lane, int phase, int l) -> cudaEvent_t {
+                return lane_ev_[((size_t) lane * 2u + (size_t) phase) * (size_t) L + (size_t) l];
+            };
+            auto ck_stream = [](cudaError_t e, const char* what) {
+                if (e != cudaSuccess) throw std::runtime_error(std::string("museglimmer prompt lanes: ") + what + ": " +
+                                                                 cudaGetErrorString(e));
+            };
+            auto norm0 = [&](const LaneCtx& c) {
+                stq_rms_norm_f32(c.x, m.layer(0).attn_norm, g.rms_eps, c.n, E, c.tmp, st);
+            };
+            auto pre_lane = [&](int l, const LaneCtx& c) {
+                const LayerWeights& w = m.layer(l);
+                stq_prompt_gemm(dense_of(w.stq_qgkv), c.tmp, false, c.qg, QG, c.n, stq_lane_, st);
+                Prep p;
+                p.q = c.qg; p.k = c.qg + 2 * qd; p.v = c.qg + 2 * qd + kd; p.ldq = p.ldk = p.ldv = QG;
+                p.pos = c.ppos; p.q_scale = g.q_scale / std::sqrt((float) g.hd); p.rope = w.rope; p.eps = g.rms_eps;
+                p.sh = w.sh; p.kv_type = m.layer_kv_type(l); p.q_out = c.qp; p.kv.c[0] = caches[(size_t) l];
+                attn_prep(p, c.n, st);
+            };
+            auto post_lane = [&](int l, const LaneCtx& c) {
+                const LayerWeights& w = m.layer(l);
+                stq_prompt_gemm(dense_of(w.stq_o), c.att, false, c.tmp, E, c.n, stq_lane_, st);
+                add_norm(c.x, c.tmp, w.post_attn, g.post_eps, c.n, E, st);
+                stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), c.x, w.ffn_norm,
+                                    g.rms_eps, c.mlp, E, c.n, stq_lane_, st);
+                FfnEnd fe;
+                fe.x = c.x; fe.mlp = c.mlp; fe.n_post = w.post_ffw; fe.eps_post = g.post_eps; fe.eps = g.rms_eps;
+                if (l + 1 < L) { fe.next_w = m.layer(l + 1).attn_norm; fe.xn = c.tmp; }
+                ffn_end(fe, c.n, E, st);
+                for (int j = 0; j < kTaps; ++j)
+                    if (kTapLayers[j] == l) drafter_tap(j, c.x, c.n, st, c.off);
+            };
+            auto launch_attn = [&](int l, const LaneCtx& c, cudaStream_t as, const FmmPrompt& fmm) {
+                const LayerWeights& w = m.layer(l);
+                AttnPrompt a;
+                a.q = c.qp; a.pos0 = c.p0; a.gate = c.qg + qd; a.ld_gate = QG; a.sh = w.sh;
+                a.kv_type = m.layer_kv_type(l); a.kv = caches[(size_t) l]; a.out = c.att; a.fmm = fmm;
+                attn_prompt(a, c.n, as);
+            };
+            auto pre_and_launch = [&](int li, int l, cudaStream_t as) {
+                pre_lane(l, lanes[li]);
+                FmmPrompt fmm;
+                if (fmm_on) fmm_prepare(l, caches[(size_t) l], lanes[li].n, lanes[li].p0, fmm, st);
+                ck_stream(cudaEventRecord(EV(li, 0, l), st), "record pre");
+                ck_stream(cudaStreamWaitEvent(as, EV(li, 0, l), 0), "wait pre");
+                launch_attn(l, lanes[li], as, fmm);
+                ck_stream(cudaEventRecord(EV(li, 1, l), as), "record attn");
+            };
+            norm0(lanes[0]);
+            norm0(lanes[1]);
+            pre_and_launch(0, 0, lane_st_[0]);
+            pre_and_launch(1, 0, lane_st_[1]);
+            for (int l = 0; l < L; ++l) {
+                ck_stream(cudaStreamWaitEvent(st, EV(0, 1, l), 0), "wait attn A");
+                post_lane(l, lanes[0]);
+                if (l + 1 < L) pre_and_launch(0, l + 1, lane_st_[0]);
+                ck_stream(cudaStreamWaitEvent(st, EV(1, 1, l), 0), "wait attn B");
+                post_lane(l, lanes[1]);
+                if (l + 1 < L) pre_and_launch(1, l + 1, lane_st_[1]);
+            }
+            return;
+        }
+    }
     if (l0 == 0) attn_input(0);
     // an 8-bit pack: the rows of this call as the one dense matrix of the block-scaled product, its plan written when
     // the rows change
@@ -298,11 +618,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
+        if (!fmm_on && a.kv_type != KvType::F16 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;
         }
+        if (fmm_on && !paced && !m.cut().split() && l1 >= g.n_layers) fmm_prepare(l, caches[(size_t) l], rows, pos0, a.fmm, st);
         attn_prompt(a, rows, st);
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
@@ -345,6 +666,128 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+    }
+}
+
+bool PromptPath::pair_ready() const {
+    if (!m_ || !lanes_ok_ || !m_->pack().has_stq || m_->pack().mx8 || main_ || m_->cut().split() || !x2_ || !tmp2_ ||
+        !mlp2_ || !qp2_ || !qg2_ || !att2_ || !dacc2_)
+        return false;
+    const Geometry& g = m_->geo();
+    if (g.n_head / std::max(1, g.n_kv) != 16 || g.hd != kHeadDim) return false;
+    for (int l = 0; l < g.n_layers; ++l) {
+        const LayerWeights& w = m_->layer(l);
+        if (!w.stq_qgkv.blob || !w.stq_o.blob || !w.stq_gate.blob || !w.stq_up.blob || !w.stq_down.blob) return false;
+    }
+    return true;
+}
+
+void PromptPath::chunk_pair(const int32_t* ta, int na, int64_t pa, const int32_t* tb, int nb, int64_t pb,
+                            const std::vector<SegKv>& caches, cudaStream_t st) {
+    if (!pair_ready()) throw std::runtime_error("museglimmer prompt: the pair pipeline is not available");
+    const MuseGlimmerModel& m = *m_;
+    cudaEventSynchronize(staged_);
+    for (int i = 0; i < na; ++i) {
+        io_h_[i] = ta[i];
+        io_h_[kChunk + i] = (int32_t) (pa + i);
+    }
+    for (int i = 0; i < nb; ++i) {
+        io_h2_[i] = tb[i];
+        io_h2_[kChunk + i] = (int32_t) (pb + i);
+    }
+    cudaMemcpyAsync(io_, io_h_, (size_t) na * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) na * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io2_, io_h2_, (size_t) nb * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io2_ + kChunk, io_h2_ + kChunk, (size_t) nb * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
+    embed_tokens(m, io_, na, x_, st);
+    embed_tokens(m, io2_, nb, x2_, st);
+    forward_pair(na, nb, pa, pb, io_ + kChunk, io2_ + kChunk, caches, st);
+}
+
+void PromptPath::forward_pair(int na, int nb, int64_t pa, int64_t pb, const int32_t* posa, const int32_t* posb,
+                              const std::vector<SegKv>& caches, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const int E = g.n_embd;
+    const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd;
+    bk::PdlScope pdl(m.pack().has_stq, true);
+    struct LaneCtx {
+        int n;
+        float *x, *tmp, *mlp, *qp, *qg, *att;
+        const int32_t* ppos;
+        int64_t p0;
+        float* dacc;
+    };
+    LaneCtx lanes[2] = {
+        {na, x_, tmp_, mlp_, qp_, qg_, att_, posa, pa, dacc_},
+        {nb, x2_, tmp2_, mlp2_, qp2_, qg2_, att2_, posb, pb, dacc2_},
+    };
+    const int L = g.n_layers;
+    auto EV = [&](int lane, int phase, int l) -> cudaEvent_t {
+        return lane_ev_[((size_t) lane * 2u + (size_t) phase) * (size_t) L + (size_t) l];
+    };
+    auto ck_stream = [](cudaError_t e, const char* what) {
+        if (e != cudaSuccess)
+            throw std::runtime_error(std::string("museglimmer prompt pair: ") + what + ": " + cudaGetErrorString(e));
+    };
+    auto norm0 = [&](const LaneCtx& c) {
+        stq_rms_norm_f32(c.x, m.layer(0).attn_norm, g.rms_eps, c.n, E, c.tmp, st);
+    };
+    auto pre_lane = [&](int l, const LaneCtx& c) {
+        const LayerWeights& w = m.layer(l);
+        stq_prompt_gemm(dense_of(w.stq_qgkv), c.tmp, false, c.qg, QG, c.n, stq_lane_, st);
+        Prep p;
+        p.q = c.qg; p.k = c.qg + 2 * qd; p.v = c.qg + 2 * qd + kd; p.ldq = p.ldk = p.ldv = QG;
+        p.pos = c.ppos; p.q_scale = g.q_scale / std::sqrt((float) g.hd); p.rope = w.rope; p.eps = g.rms_eps;
+        p.sh = w.sh; p.kv_type = m.layer_kv_type(l); p.q_out = c.qp; p.kv.c[0] = caches[(size_t) l];
+        attn_prep(p, c.n, st);
+    };
+    auto post_lane = [&](int l, const LaneCtx& c) {
+        const LayerWeights& w = m.layer(l);
+        stq_prompt_gemm(dense_of(w.stq_o), c.att, false, c.tmp, E, c.n, stq_lane_, st);
+        add_norm(c.x, c.tmp, w.post_attn, g.post_eps, c.n, E, st);
+        stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), c.x, w.ffn_norm,
+                            g.rms_eps, c.mlp, E, c.n, stq_lane_, st);
+        FfnEnd fe;
+        fe.x = c.x; fe.mlp = c.mlp; fe.n_post = w.post_ffw; fe.eps_post = g.post_eps; fe.eps = g.rms_eps;
+        if (l + 1 < L) { fe.next_w = m.layer(l + 1).attn_norm; fe.xn = c.tmp; }
+        ffn_end(fe, c.n, E, st);
+        if (m.has_drafter())
+            for (int j = 0; j < kTaps; ++j)
+                if (kTapLayers[j] == l) {
+                    wg::pack(c.x, E, E, c.n, dact_, st);
+                    project_tap_into(j, c.n, st, dact_, c.dacc, c.mlp);
+                }
+    };
+    const bool fmm_on = fmm_env_on();
+    auto launch_attn = [&](int l, const LaneCtx& c, cudaStream_t as, const FmmPrompt& fmm) {
+        const LayerWeights& w = m.layer(l);
+        AttnPrompt a;
+        a.q = c.qp; a.pos0 = c.p0; a.gate = c.qg + qd; a.ld_gate = QG; a.sh = w.sh;
+        a.kv_type = m.layer_kv_type(l); a.kv = caches[(size_t) l]; a.out = c.att; a.fmm = fmm;
+        attn_prompt(a, c.n, as);
+    };
+    auto pre_and_launch = [&](int li, int l, cudaStream_t as) {
+        pre_lane(l, lanes[li]);
+        FmmPrompt fmm;
+        if (fmm_on) fmm_prepare(l, caches[(size_t) l], lanes[li].n, lanes[li].p0, fmm, st);
+        ck_stream(cudaEventRecord(EV(li, 0, l), st), "record pre");
+        ck_stream(cudaStreamWaitEvent(as, EV(li, 0, l), 0), "wait pre");
+        launch_attn(l, lanes[li], as, fmm);
+        ck_stream(cudaEventRecord(EV(li, 1, l), as), "record attn");
+    };
+    norm0(lanes[0]);
+    norm0(lanes[1]);
+    pre_and_launch(0, 0, lane_st_[0]);
+    pre_and_launch(1, 0, lane_st_[1]);
+    for (int l = 0; l < L; ++l) {
+        ck_stream(cudaStreamWaitEvent(st, EV(0, 1, l), 0), "wait attn A");
+        post_lane(l, lanes[0]);
+        if (l + 1 < L) pre_and_launch(0, l + 1, lane_st_[0]);
+        ck_stream(cudaStreamWaitEvent(st, EV(1, 1, l), 0), "wait attn B");
+        post_lane(l, lanes[1]);
+        if (l + 1 < L) pre_and_launch(1, l + 1, lane_st_[1]);
     }
 }
 

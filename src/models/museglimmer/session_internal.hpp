@@ -75,6 +75,15 @@ struct Shared {
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
+    // (Lapilli, V100) decode FMM page-reader workspace (one global layer at a time)
+    uint16_t *fmm_mu = nullptr, *fmm_vmean = nullptr;
+    float* fmm_trace = nullptr;
+    float* fmm_mass = nullptr;
+    uint16_t* fmm_sel = nullptr;
+    int* fmm_sel_cnt = nullptr;
+    uint32_t* fmm_bitmap = nullptr;
+    int fmm_max_pages = 0;
+    int fmm_bitmap_words = 0;
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
@@ -238,9 +247,10 @@ private:
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
     // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
     bool alone() const { return m_.sessions() == 1; }
-    // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index
+    // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index.
+    // `race`: a Zero Entropy Speculation tree window's fixed-randomness exponential-race target draw.
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
-                        const int32_t* offsets = nullptr);
+                        const int32_t* offsets = nullptr, bool race = false);
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
     void draft_reset(int64_t pos);
@@ -277,6 +287,7 @@ private:
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
+    float* mze_h_ = nullptr;      // pinned gather for MZE verification (tree target rows' logits at picks and children)
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
@@ -286,6 +297,7 @@ private:
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
     bk::SamplerParams sampling_;
+    int64_t draw_pos_ = -1;                  // window position of the last draw's row 0 (the draft tree's counter base)
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
 };

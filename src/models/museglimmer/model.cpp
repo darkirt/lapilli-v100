@@ -16,12 +16,14 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -155,6 +157,11 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (!host_.empty()) {
+        const core::OnDevice on(device_);
+        for (void* p : host_) cudaFreeHost(p);
+        host_.clear();
+    }
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -164,6 +171,78 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
     dev_.push_back({load_dev_, p});
     return p;
+}
+
+// Pinned, portable host memory the card maps and reads directly (the host pointer is kept for cudaFreeHost).
+void* MuseGlimmerModel::host_buf(uint64_t bytes) {
+    const core::OnDevice on(load_dev_);
+    void* p = nullptr;
+    if (cudaHostAlloc(&p, (size_t) bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return nullptr;
+    host_.push_back(p);
+    return p;
+}
+
+void MuseGlimmerModel::free_device_ptr(void* p) {
+    if (!p) return;
+    for (auto it = dev_.begin(); it != dev_.end(); ++it) {
+        if (it->second == p) {
+            const core::OnDevice on(it->first);
+            cudaFree(p);
+            dev_.erase(it);
+            return;
+        }
+    }
+}
+
+bool MuseGlimmerModel::transcode_affine(std::string& err) {
+    auto env_int = [](const char* name, int def) {
+        const char* e = std::getenv(name);
+        if (!e || !e[0]) return def;
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        return end != e && !*end && v >= 3 && v <= 4 ? (int) v : def;
+    };
+    const int abits = env_int("MUSE_AFFINE_ATTN_BITS", 4);
+    const int mbits = env_int("MUSE_AFFINE_MLP_BITS", 3);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int l = 0; l < pack_.geo.n_layers; ++l) {
+        LayerWeights& w = layers_[(size_t) l];
+        struct One { StqMat* m; int bits; const char* name; };
+        One mats[5] = {{&w.stq_qgkv, abits, "attn_qgkv"}, {&w.stq_o, abits, "attn_output"},
+                       {&w.stq_gate, mbits, "ffn_gate"}, {&w.stq_up, mbits, "ffn_up"}, {&w.stq_down, mbits, "ffn_down"}};
+        for (One& one : mats) {
+            StqMat& sm = *one.m;
+            if (!sm.blob || !sm.rows) continue;
+            const StqDenseMat src = dense_of(sm);
+            const uint64_t nbytes = stq_affine_bytes(sm.rows, sm.K, one.bits);
+            uint8_t* dst = static_cast<uint8_t*>(device_buf(nbytes));
+            if (!dst) {
+                err = "out of device memory for the fast-affine transcode of blk." + std::to_string(l) + "." + one.name;
+                return false;
+            }
+            stq_affine_transcode(src, dst, one.bits, nullptr);
+            if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                err = "fast-affine transcode failed on blk." + std::to_string(l) + "." + one.name;
+                return false;
+            }
+            const StqAffineLayout lay = stq_affine_layout(sm.rows, sm.K, one.bits);
+            void* old_blob = const_cast<uint8_t*>(sm.blob);
+            sm.fast_codes = dst + lay.codes;
+            sm.fast_scales = reinterpret_cast<const uint16_t*>(dst + lay.scales);
+            sm.fast_suh = reinterpret_cast<const uint16_t*>(dst + lay.suh);
+            sm.fast_svh = reinterpret_cast<const uint16_t*>(dst + lay.svh);
+            sm.fast_bits = one.bits;
+            weight_bytes_ = weight_bytes_ >= sm.bytes ? weight_bytes_ - sm.bytes : 0;
+            sm.bytes = nbytes;
+            weight_bytes_ += nbytes;
+            free_device_ptr(old_blob);
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double sec = std::chrono::duration<double>(t1 - t0).count();
+    basalt::log::info("basalt museglimmer", "fast-affine transcode: attn=%d-bit mlp=%d-bit, %.2f GiB on the card, %.1f s", abits,
+                      mbits, (double) weight_bytes_ / (double) kGiB, sec);
+    return true;
 }
 
 // A norm's BF16 weights as the fp32 factors the kernels read: 1 + w for a layer's centered norms, w for the final one.
@@ -239,6 +318,40 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     m.rows = rows;
     m.K = K;
     weight_bytes_ += t->bytes;
+    m.scale = small_f32(name + ".scale", reads, file, err);
+    return m.scale != nullptr;
+}
+
+// The input embedding kept in pinned mapped host RAM: the same NVFP4_PLANES bytes read by the embedding kernel over
+// PCIe one row a token (about 722 MiB away from the card); the FP32 tensor scale stays on the device.
+bool MuseGlimmerModel::mat_host(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                                std::string& err) {
+    namespace nvfp4p = basalt::kernels::nvfp4p;
+    const TensorRef* t = pack_.find(name + ".weight");
+    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
+        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    void* hp = host_buf(t->bytes);
+    if (!hp) {
+        err = "out of host memory loading " + name;
+        return false;
+    }
+    if (!platform::pread_all(fd_, hp, t->bytes, t->offset)) {
+        err = "cannot read " + name;
+        return false;
+    }
+    void* dp = nullptr;
+    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
+        err = "cannot map the host buffer of " + name;
+        return false;
+    }
+    m.w = static_cast<const uint8_t*>(dp);
+    m.rows = rows;
+    m.K = K;
+    m.q8cols = false;
+    host_weight_bytes_ += t->bytes;
     m.scale = small_f32(name + ".scale", reads, file, err);
     return m.scale != nullptr;
 }
@@ -345,9 +458,16 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (pack_.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
-                  : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
-        return fail(err);
+    if (pack_.mx8) {
+        if (!mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err))
+            return fail(err);
+    } else if (host_embed_enabled() && cut_.cards() == 1) {
+        if (!mat_host("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
+            return fail(err);
+    } else {
+        if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
+            return fail(err);
+    }
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -488,6 +608,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                       (double) weight_bytes_ / (double) kGiB,
                       pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", (long long) ctx_,
                       (unsigned long long) n_sess, kv_name(kv_));
+    if (host_weight_bytes_ != 0)
+        basalt::log::info("basalt museglimmer", "host-mapped weights: %.2f GiB in pinned RAM (embedding/selector)",
+                          (double) host_weight_bytes_ / (double) kGiB);
     return {};
 }
 
@@ -500,6 +623,134 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         cudaDeviceGetStreamPriorityRange(&lo, &hi);
         if (cudaStreamCreateWithPriority(&clear_streams_[(size_t) c], cudaStreamNonBlocking, hi) != cudaSuccess)
             return {model::Status::Error, "museglimmer: cannot create a stream"};
+    }
+    if (fast_affine_enabled() && pack_.has_stq && basalt::volta::card() && !cut_.split()) {
+        std::string terr;
+        if (!transcode_affine(terr)) return {model::Status::Error, "museglimmer: " + terr};
+    }
+    // (Lapilli, V100) window_gemm's NVFP4 path needs tensor maps the V100 does not have; its matrices used by the
+    // window gemm (the head and, with --spec, the DFlash 2 drafter's projections) are converted once. The head goes to
+    // the direct HMMA.884 layout (same bytes as the planes, read half as often as Q8Cols); a shape that layout does not
+    // take falls back to Q8Cols. The FP32 tensor scale stays wgemm::Matrix::scale; the original planes are freed.
+    const auto to_direct4 = [&](Mat& m) -> bool {
+        if (pack_.mx8 || !m.w || m.q8cols || m.direct4 || !basalt::volta::card()) return true;
+        if (m.rows % 8 || m.K % 512) return false;
+        const core::OnDevice on(device_);
+        load_dev_ = device_;
+        const size_t dbytes = (size_t) basalt::kernels::wgemm::nvfp4_direct_bytes(m.rows, m.K);
+        auto* d = static_cast<uint8_t*>(device_buf(dbytes));
+        if (!d) return false;
+        try {
+            basalt::kernels::wgemm::nvfp4_planes_to_direct(m.w, m.rows, m.K, d, nullptr);
+        } catch (const std::exception&) {
+            free_device_ptr(d);
+            return false;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            free_device_ptr(d);
+            return false;
+        }
+        void* old = const_cast<uint8_t*>(m.w);
+        for (auto it = dev_.begin(); it != dev_.end(); ++it)
+            if (it->first == device_ && it->second == old) { cudaFree(old); dev_.erase(it); break; }
+        (void) cudaGetLastError();
+        m.w = d;
+        m.direct4 = true;
+        const uint64_t old_bytes = basalt::kernels::nvfp4p::bytes(m.rows, m.K);
+        weight_bytes_ = weight_bytes_ >= old_bytes ? weight_bytes_ - old_bytes : 0;
+        weight_bytes_ += dbytes;
+        return true;
+    };
+    const auto to_q8cols = [&](Mat& m) -> bool {
+        if (pack_.mx8 || !m.w || m.q8cols || m.direct4 || !basalt::volta::card()) return true;
+        const core::OnDevice on(device_);
+        load_dev_ = device_;
+        const size_t qbytes = (size_t) basalt::kernels::wgemm::q8_cols_bytes(m.rows, m.K);
+        auto* q = static_cast<uint8_t*>(device_buf(qbytes));
+        if (!q) return false;
+        try {
+            nvfp4_planes_to_q8cols(m.w, m.rows, m.K, q,
+                                   reinterpret_cast<uint16_t*>(q + (size_t) m.rows * (size_t) m.K),
+                                   basalt::kernels::wgemm::q8_cols_ld(m.rows), nullptr);
+        } catch (const std::exception&) {
+            free_device_ptr(q);
+            return false;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            free_device_ptr(q);
+            return false;
+        }
+        void* old = const_cast<uint8_t*>(m.w);
+        for (auto it = dev_.begin(); it != dev_.end(); ++it)
+            if (it->first == device_ && it->second == old) { cudaFree(old); dev_.erase(it); break; }
+        (void) cudaGetLastError();
+        m.w = q;
+        m.q8cols = true;
+        const uint64_t old_bytes = basalt::kernels::nvfp4p::bytes(m.rows, m.K);
+        weight_bytes_ = weight_bytes_ >= old_bytes ? weight_bytes_ - old_bytes : 0;
+        weight_bytes_ += qbytes;
+        return true;
+    };
+    const bool head_direct = to_direct4(head_);
+    if (!head_direct && !to_q8cols(head_))
+        return {model::Status::Error, "museglimmer: out of device memory converting the head to the direct NVFP4 layout"};
+    if (draft_ && basalt::volta::card()) {
+        // DFlash2 projections that fit the direct HMMA.884 layout (rows % 8, K % 512) go there too; the rest stay in
+        // NVFP4 and use the Q8Cols scratch when the layout does not take them.
+        bool need_scratch = false;
+        size_t maxq = 0;
+        int converted = 0;
+        const auto conv = [&](Mat& m) -> bool {
+            if (pack_.mx8 || !m.w || m.direct4 || m.q8cols || !basalt::volta::card()) return true;
+            if (m.rows % 8 || m.K % 512) {
+                need_scratch = true;
+                maxq = std::max(maxq, (size_t) basalt::kernels::wgemm::q8_cols_bytes(m.rows, m.K));
+                return true;
+            }
+            if (!to_direct4(m)) return false;
+            ++converted;
+            return true;
+        };
+        for (int j = 0; j < kTaps; ++j)
+            if (!conv(draft_->fc[j])) return {model::Status::Error, "museglimmer: out of device memory converting the drafter to the direct NVFP4 layout"};
+        for (DraftLayer& L : draft_->layers)
+            if (!conv(L.q) || !conv(L.k) || !conv(L.v) || !conv(L.o) || !conv(L.gate) || !conv(L.up) || !conv(L.down))
+                return {model::Status::Error, "museglimmer: out of device memory converting the drafter to the direct NVFP4 layout"};
+        // The convolution projections (BF16 on the release) also fit F16Direct: FP16 HMMA.884 instead of the
+        // emulated BF16 products; their rows of the prompt path never use them (only the context's k/v).
+        const int64_t dyn = 4 * pack_.geo.n_embd / pack_.geo.draft.conv_group;
+        int conv_converted = 0;
+        const auto conv_f16 = [&](const uint16_t*& ptr) -> bool {
+            if (!ptr || pack_.mx8 || !basalt::volta::card()) return true;
+            if (dyn % 8 || pack_.geo.n_embd % 512) return false;
+            const uint64_t bytes = (uint64_t) dyn * (uint64_t) pack_.geo.n_embd * 2;
+            auto* q = static_cast<uint8_t*>(device_buf(bytes));
+            if (!q) return false;
+            try {
+                basalt::kernels::wgemm::bf16_to_f16_direct(ptr, dyn, pack_.geo.n_embd, q, nullptr);
+            } catch (const std::exception&) {
+                free_device_ptr(q);
+                return false;
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                free_device_ptr(q);
+                return false;
+            }
+            void* old = const_cast<uint16_t*>(ptr);
+            free_device_ptr(old);
+            (void) cudaGetLastError();
+            ptr = reinterpret_cast<const uint16_t*>(q);
+            ++conv_converted;
+            return true;
+        };
+        for (DraftLayer& L : draft_->layers) {
+            if (!conv_f16(L.conv_a) || !conv_f16(L.conv_f))
+                return {model::Status::Error, "museglimmer: out of device memory converting the drafter convolutions to F16Direct"};
+            L.conv_direct = true;
+        }
+        if (need_scratch) basalt::kernels::wgemm::prepare_v70_nvfp4_scratch(maxq);
+        basalt::log::info("basalt museglimmer", "direct HMMA.884 layout: head=%s, drafter=%d matrices, conv=%d, %.2f GiB on the card",
+                          head_direct ? "direct4" : "q8cols", converted, conv_converted, (double) weight_bytes_ / (double) kGiB);
     }
     // what one conversation of the whole context maps on card c, its window graphs counted
     const auto one_conv = [&](int c) { return floor_shapes_[(size_t) c].plan.conv(ctx_) + kSessionGraphs; };
@@ -614,6 +865,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     for (const auto& [name, t] : pack.tensors) {
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
+        if (host_embed_enabled() && !split && name == "token_embd.weight") continue;   // mapped host memory
         if (t.type == kTypeBF16) {   // a norm: its fp32 factors
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
@@ -669,8 +921,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
 uint64_t drafter_card_bytes(const Pack& pack) {
     uint64_t n = 0;
-    for (const auto& [name, t] : pack.tensors)
-        if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+    const bool host_sel = host_selector_enabled();
+    for (const auto& [name, t] : pack.tensors) {
+        if (!name.starts_with("dflash.")) continue;
+        if (host_sel && (name == "dflash.selector.pred" || name == "dflash.selector.succ")) continue;   // mapped host memory
+        n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+    }
     return n;
 }
 

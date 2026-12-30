@@ -39,6 +39,11 @@ struct DenseRowsArgs {
     const float* inv;
     float* out;
     int K, rows, T, n, n_mat;
+    bool global_scale;   ///< hi/inv are the per-token global-scale form (Volta WMMA T<=16)
+    int ksplit = 1;      ///< split-K blocks per band (Volta WMMA wave-balancing)
+    float* out1 = nullptr;   ///< split 1 partial rows (T*rows floats)
+    float* out2 = nullptr;   ///< split 2 partial rows
+    float* out3 = nullptr;   ///< split 3 partial rows
     uint32_t mult, mask0, mask1;
     // The second matrix's rate (a lone launch or a same-rate dual carries m0's): a mixed-rate dual decodes each
     // matrix at its own rate. Appended last so w0/w1 keep their parameter offsets.

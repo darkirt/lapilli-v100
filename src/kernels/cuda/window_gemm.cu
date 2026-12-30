@@ -3,6 +3,7 @@
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
 #include "window_gemm_v70.hpp"
+#include "basalt/kernels/volta_card.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -283,6 +284,7 @@ const Kernel& kernel_for(const Call& c, int nt) {
 }  // namespace
 
 int k_chunk(Format f) {
+    if (f == Format::Nvfp4Direct || f == Format::F16Direct) return 512;
     if (f == Format::F8) return detail::f8(2, 1).ch;   // the fewest warps, the narrowest K an F8 call can take
     Call c{};
     c.fmt = f;
@@ -458,6 +460,18 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (T <= 0) return;
     if (c.fmt == Format::Q8Cols) {   // (Lapilli, V100)
         v70::gemm(c, act, T, stream);
+        return;
+    }
+    if (c.fmt == Format::Nvfp4Direct) {   // (Lapilli, V100)
+        v70::gemm_nvfp4_direct(c, act, T, stream);
+        return;
+    }
+    if (c.fmt == Format::F16Direct) {   // (Lapilli, V100)
+        v70::gemm_f16_direct(c, act, T, stream);
+        return;
+    }
+    if (c.fmt == Format::Nvfp4 && basalt::volta::card()) {   // (Lapilli, V100) no Blackwell tensor maps
+        v70::gemm_nvfp4(c, act, T, stream);
         return;
     }
     const int groups = (T + kRows - 1) / kRows;

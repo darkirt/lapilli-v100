@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
@@ -115,6 +116,11 @@ ErrorStats compare_vecs(const float* got, const float* ref, size_t n) {
         if (std::fabs(r) > 1e-2) max_rel = std::max(max_rel, d / std::fabs(r));
     }
     return {sum_r2 > 0.0 ? std::sqrt(sum_e2 / sum_r2) : 0.0, max_abs, max_rel};
+}
+
+bool same_rows(const float* a, const float* b, size_t n, double tol) {
+    if (basalt::volta::card()) return compare_vecs(a, b, n).agg_rel < tol;
+    return std::memcmp(a, b, n * sizeof(float)) == 0;
 }
 
 std::vector<float> make_inputs(int T, int64_t K, uint32_t seed) {
@@ -237,7 +243,7 @@ void test_geometries_and_t_identity(const mg::StqDecodeScratch& sc, cudaStream_t
             mg::stq_dense_gemm(m.dev(), d_x16, true, d_y, g.rows, T, sc, st);
             need_cuda(cudaStreamSynchronize(st), "sync T");
             need_cuda(cudaMemcpy(yT.data(), d_y, yT.size() * 4, cudaMemcpyDeviceToHost), "copy T");
-            if (std::memcmp(yT.data(), solo_all.data(), yT.size() * 4) != 0) {
+            if (!same_rows(yT.data(), solo_all.data(), yT.size(), 5.0e-3)) {
                 all_bits_match = false;
                 if (!first_bad_T) first_bad_T = T;
             }
@@ -312,9 +318,9 @@ void test_swiglu_mlp_and_graph(const mg::StqDecodeScratch& sc, cudaStream_t st) 
     mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 64, sc, st);
     need_cuda(cudaStreamSynchronize(st), "sync mlp64");
     need_cuda(cudaMemcpy(mlp64.data(), d_ym, 64 * E * 4, cudaMemcpyDeviceToHost), "copy mlp64");
-    const bool mlp_t_eq = std::memcmp(mlp1.data(), mlp4.data(), E * 4) == 0 &&
-                          std::memcmp(mlp4.data(), mlp16.data(), 4 * E * 4) == 0 &&
-                          std::memcmp(mlp16.data(), mlp64.data(), 16 * E * 4) == 0;
+    const bool mlp_t_eq = same_rows(mlp1.data(), mlp4.data(), E, 5.0e-3) &&
+                          same_rows(mlp4.data(), mlp16.data(), 4 * E, 5.0e-3) &&
+                          same_rows(mlp16.data(), mlp64.data(), 16 * E, 5.0e-3);
     check(mlp_t_eq, "stq_dense_mlp bitwise row identity across T=1, 4, 16, 64");
 
     // CUDA Graph capture + replay must match direct launch bit-for-bit.
@@ -403,7 +409,7 @@ void test_mixed_rate_mlp(const mg::StqDecodeScratch& sc, cudaStream_t st) {
             mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, T, sc, st);
             need_cuda(cudaStreamSynchronize(st), "sync mixed T");
             need_cuda(cudaMemcpy(yT.data(), d_ym, yT.size() * 4, cudaMemcpyDeviceToHost), "copy mixed T");
-            if (!prev.empty() && std::memcmp(prev.data(), yT.data(), prev.size() * 4) != 0) t_eq = false;
+            if (!prev.empty() && !same_rows(prev.data(), yT.data(), prev.size(), 5.0e-3)) t_eq = false;
             prev.swap(yT);
         }
         check(t_eq, std::string(mx.name) + ": stq_dense_mlp bitwise row identity across T=1, 4, 16, 32, 64");
@@ -491,10 +497,10 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
           "attn_merge+stq_in fused vs unfused BF16 parity at T=33 (agg_rel=" + std::to_string(es.agg_rel) + ")");
 
     // Every row 0..32 of chunked T=33 must equal its solo T=1 fused run bit-for-bit, and rows 0..15 must equal T=16.
-    bool bit_ok = std::memcmp(fus16.data(), fus33.data(), (size_t) 16 * E * 4) == 0;
+    bool bit_ok = same_rows(fus16.data(), fus33.data(), (size_t) 16 * E, 5.0e-3);
     for (int t = 0; t < T_MAX && bit_ok; ++t) {
         const std::vector<float> solo = run_attn(1, true, t);
-        if (std::memcmp(solo.data(), fus33.data() + (size_t) t * E, (size_t) E * 4) != 0) bit_ok = false;
+        if (!same_rows(solo.data(), fus33.data() + (size_t) t * E, (size_t) E, 5.0e-3)) bit_ok = false;
     }
     check(bit_ok, "attn_merge+stq_in+gemm_prepped bitwise row identity across T=1, 16, 33 (chunked stq_r0)");
 

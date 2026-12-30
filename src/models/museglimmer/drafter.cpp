@@ -8,6 +8,7 @@
 #include "models/museglimmer/split_run.hpp"
 
 #include <cmath>
+#include <stdexcept>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -17,7 +18,7 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
               const wg::Workspace& ws, cudaStream_t s) {
     wg::pack(x, E, E, rows, act, s);
     wg::Call c;
-    c.fmt = wg::Format::Nvfp4;
+    c.fmt = w.fc[j].direct4 ? wg::Format::Nvfp4Direct : w.fc[j].q8cols ? wg::Format::Q8Cols : wg::Format::Nvfp4;
     c.K = E;
     c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, j == 0 ? dacc : tmp, E};
     wg::gemm(c, act, rows, ws, s);
@@ -43,7 +44,7 @@ void Session::drafter_tap(int j, const float* x, int rows) {
 
 // A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
 // attention's): only the drafts depend on them.
-void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
+void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st, int row_off) {
     if (!m_->has_drafter()) return;
     const int E = m_->geo().n_embd;
     // Pack where the residual lives. Only the BF16 input to the projection crosses the split.
@@ -62,17 +63,33 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
         split_check(cudaStreamWaitEvent(st, tap_used_, 0), "cudaStreamWaitEvent");
         return;
     }
-    project_tap(j, rows, st);
+    project_tap(j, rows, st, row_off);
 }
 
-void PromptPath::project_tap(int j, int rows, cudaStream_t st) {
+void PromptPath::project_tap_into(int j, int rows, cudaStream_t st, void* dact, float* dacc, float* scratch) {
     const int E = m_->geo().n_embd;
     // the chunk's MLP output is spent once its layer has ended
-    product(m_->drafter().fc[j], j == 0 ? dacc_ : mlp_, E, dact_, rows, st);
-    if (j > 0) bk::add_scaled(dacc_, mlp_, nullptr, (int64_t) rows * E, st);
+    product(m_->drafter().fc[j], j == 0 ? dacc : scratch, E, dact, rows, st);
+    if (j > 0) bk::add_scaled(dacc, scratch, nullptr, (int64_t) rows * E, st);
+}
+
+void PromptPath::project_tap(int j, int rows, cudaStream_t st, int row_off) {
+    const int E = m_->geo().n_embd;
+    project_tap_into(j, rows, st, dact_, dacc_ + (size_t) row_off * (size_t) E, mlp_ + (size_t) row_off * (size_t) E);
 }
 
 void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st) {
+    draft_commit_from(ds, rows, pos0, dacc_, st);
+}
+
+void PromptPath::draft_commit_pair(DraftState& ds, int na, int64_t pa, int nb, int64_t pb, cudaStream_t st) {
+    if (!m_->has_drafter()) return;
+    draft_commit_from(ds, na, pa, dacc_, st);
+    if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("museglimmer prompt: the pair's first commit failed");
+    draft_commit_from(ds, nb, pb, dacc2_, st);
+}
+
+void PromptPath::draft_commit_from(DraftState& ds, int rows, int64_t pos0, const float* dacc, cudaStream_t st) {
     if (!m_->has_drafter()) return;
     const Geometry& g = m_->geo();
     const DraftWeights& w = m_->drafter();
@@ -93,7 +110,7 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
     Ops ops{*this, w, kd, st};
     upload_positions(cpos_h_, cpos_, rows, pos0, st);
-    wg::norm_pack(dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
+    wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
                                   ds.dv.data(), pos0, ds.cells, st);
     note_commit(ds, pos0, rows);

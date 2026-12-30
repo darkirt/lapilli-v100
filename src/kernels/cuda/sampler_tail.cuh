@@ -259,6 +259,23 @@ __device__ __forceinline__ void tail_temp_stage(float* x, int n_keep, const Samp
 }
 
 
+// Zero Entropy Speculation's fixed-randomness exponential-race pick over a kept list: argmax_i logit_i - log(-log U_i),
+// with U_i Philox(seed, counter, token id). `logits` are the temperature-scaled survivor logits; the common softmax
+// normalizer cancels. One thread.
+__device__ __forceinline__ int race_pick_index(const float* logits, const int* ids, int n_keep, const SamplerParams& p, int t) {
+    if (n_keep <= 0) return 0;
+    const uint64_t cnt = row_counter(p, t), seed = row_seed(p, t);
+    double best = -INFINITY;
+    int bi = 0;
+    for (int i = 0; i < n_keep; ++i) {
+        if (!isfinite(logits[i])) continue;
+        const double u = (double) philox_race_uniform(seed, cnt, (uint32_t) ids[i]);
+        const double score = (double) logits[i] - ::log(-::log(u));
+        if (score > best) { best = score; bi = i; }
+    }
+    return bi;
+}
+
 /// /// **THE TAIL ON ONE WARP.**  `sel_ids` / `sel_logit` (shared, `k` entries) are the top_k list in selection order;
 /// /// the 32 lanes of one warp call this and lane 0 writes `out[t]`.  The tail's doubles run on one warp (FP64 issues
 /// /// at a small fraction of FP32): the lanes share the `exp`s (one per entry, into `ex`) and then the quotients, and
@@ -321,13 +338,18 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();
     if (lane == 0) {
-        const float u = philox_uniform(p.seed, row_counter(p, t));
         double cum = 0.0;
         int pi = n_keep > 0 ? n_keep - 1 : 0;
         int pick = sel_ids[pi];
-        for (int i = 0; i < n_keep; ++i) {
-            cum += ex[i];
-            if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
+        if (p.race_pick && p.n_drawn == 0 && n_keep > 0) {
+            pi = race_pick_index(sel_logit, sel_ids, n_keep, p, t);
+            pick = sel_ids[pi];
+        } else {
+            const float u = philox_uniform(p.seed, row_counter(p, t));
+            for (int i = 0; i < n_keep; ++i) {
+                cum += ex[i];
+                if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
+            }
         }
         if (t < p.n_drawn && n_keep > 0) {
             pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick);

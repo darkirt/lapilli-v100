@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,6 +28,22 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
+
+/// (experiments) Keep the large input embedding and/or the drafter's selector codebooks in pinned mapped host RAM
+/// instead of the card. Same bytes, read over PCIe where they are used; opt in with the environment so the default and
+/// the parity tests keep the device placement.
+inline bool host_embed_enabled() {
+    const char* e = std::getenv("MUSE_HOST_EMBED");
+    return e != nullptr && e[0] != 0 && e[0] != '0';
+}
+inline bool host_selector_enabled() {
+    const char* e = std::getenv("MUSE_HOST_SELECTOR");
+    return e != nullptr && e[0] != 0 && e[0] != '0';
+}
+inline bool fast_affine_enabled() {
+    const char* e = std::getenv("MUSE_AFFINE");
+    return e != nullptr && e[0] != 0 && e[0] != '0';
+}
 
 /// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
 /// The neural block and the attention scratch keep their own widths.
@@ -46,6 +63,8 @@ struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    bool q8cols = false;   ///< (Lapilli, V100) w holds window_gemm's Format::Q8Cols instead of NVFP4 planes
+    bool direct4 = false;  ///< (Lapilli, V100) w holds window_gemm's Format::Nvfp4Direct layout instead of NVFP4 planes
 };
 
 struct LayerWeights {
@@ -62,7 +81,13 @@ struct LayerWeights {
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
 
-inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
+inline StqDenseMat dense_of(const StqMat& m) {
+    StqDenseMat d{m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n};
+    d.fast_codes = m.fast_codes;
+    d.fast_scales = m.fast_scales;
+    d.fast_bits = m.fast_bits;
+    return d;
+}
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
@@ -129,8 +154,13 @@ private:
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
-    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err,
+                                   bool host_mapped = false);
+    bool mat_host(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     void* device_buf(uint64_t bytes);
+    void* host_buf(uint64_t bytes);
+    void free_device_ptr(void* p);
+    bool transcode_affine(std::string& err);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -147,6 +177,7 @@ private:
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
+    std::vector<void*> host_;                ///< mapped pinned host allocations, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
@@ -154,6 +185,7 @@ private:
     std::vector<RopeTab> rope_swa_;          ///< per card
     RopeTab rope_full_;
     uint64_t weight_bytes_ = 0;
+    uint64_t host_weight_bytes_ = 0;
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;

@@ -5,6 +5,7 @@
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/volta_card.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -115,7 +116,7 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
         return;
     }
     wg::Call c;
-    c.fmt = wg::Format::Nvfp4;
+    c.fmt = m.direct4 ? wg::Format::Nvfp4Direct : m.q8cols ? wg::Format::Q8Cols : wg::Format::Nvfp4;
     c.K = m.K;
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
     c.n = 1;
@@ -183,16 +184,56 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
-        if (w.stq_o.blob) {
+        static const bool fmm_on = []() { const char* e = std::getenv("MUSE_FMM"); return !(e && e[0] == '0'); }();
+        static const bool decode_on = []() { const char* e = std::getenv("MUSE_FMM_DECODE"); return e && e[0] == '1'; }();
+        static const int64_t fmm_min_keys = []() { const char* e = std::getenv("MUSE_FMM_DECODE_MIN"); return e && e[0] ? (int64_t) std::atoll(e) : (int64_t) 32768; }();
+        if (decode_on && fmm_on && x.fmm_mu && !view_ && p.kv.at.n == 0 && s.window == 0 && m_.layer_kv_type(l) == KvType::N4 &&
+            rows <= kRows && full_keys >= fmm_min_keys) {
+            static const int top = []() { const char* e = std::getenv("MUSE_FMM_DECODE_TOP"); return e && e[0] ? std::atoi(e) : 32; }();
+            static const int local = []() { const char* e = std::getenv("MUSE_FMM_LOCAL"); return e && e[0] ? std::atoi(e) : 1024; }();
+            static const float var_env = []() { const char* e = std::getenv("MUSE_FMM_VAR"); return e && e[0] ? (float) std::atof(e) : 1.0f; }();
+            static const float clamp_env = []() { const char* e = std::getenv("MUSE_FMM_CLAMP"); return e && e[0] ? (float) std::atof(e) : 4.0f; }();
+            a.fmm.mu = x.fmm_mu;
+            a.fmm.vmean = x.fmm_vmean;
+            a.fmm.trace = x.fmm_trace;
+            a.fmm.mass = x.fmm_mass;
+            a.fmm.mass_stride = x.fmm_max_pages;
+            a.fmm.sel = x.fmm_sel;
+            a.fmm.sel_stride = 1024;
+            a.fmm.sel_cnt = x.fmm_sel_cnt;
+            a.fmm.bitmap = x.fmm_bitmap;
+            a.fmm.bitmap_words = x.fmm_bitmap_words;
+            a.fmm.page_limit = std::min(x.fmm_max_pages, (int) (full_keys / 64));
+            a.fmm.top_pages = top;
+            a.fmm.min_pos = 16384;
+            a.fmm.local = local > 0 ? local : 1024;
+            a.fmm.chunks = 35;
+            a.fmm.var_gain = 0.5f * g_.q_scale * g_.q_scale / (float) g_.hd * var_env;
+            a.fmm.var_clamp = clamp_env;
+        }
+        const bool fused_o = w.stq_o.blob && !(basalt::volta::card() && rows <= 16);
+        const bool fast_o = w.stq_o.blob && w.stq_o.fast_codes && basalt::volta::card() && rows <= 16;
+        if (fused_o) {
             a.stq_suh = w.stq_o.suh();
             a.stq_hi = x.stq.act_hi;
             a.stq_inv = x.stq.act_inv;
             a.stq_r0 = 0;
             a.stq_T = rows;
         }
+        if (fast_o) {
+            a.out_suh = w.stq_o.suh();
+            a.out_raw = x.stq.inner_u;
+            a.out_amax = x.stq.act_inv;
+        }
         attn_rows(a, qd, rows, st);
-        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
-        else product(x, w.o, x.tmp, E, rows, x.act, st);
+        if (w.stq_o.blob) {
+            if (fast_o)
+                stq_dense_gemm_prepped_affine(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+            else if (basalt::volta::card() && rows <= 16)
+                stq_dense_gemm(dense_of(w.stq_o), x.act, true, x.tmp, E, rows, x.stq, st);
+            else
+                stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        } else product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
@@ -235,7 +276,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
-                             const int32_t* offsets) {
+                             const int32_t* offsets, bool race) {
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;
@@ -257,7 +298,9 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
         }
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
     }
+    sp.race_pick = race;
     sampling_ = sp;
+    draw_pos_ = r.pos + t0;
     sp.row_offsets = offsets;
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {

@@ -258,13 +258,17 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
     __syncwarp();
     if (lane == 0) {
-        const float u = philox_uniform(p.seed, row_counter(p, t));
         int pi = n_keep > 0 ? n_keep - 1 : 0;
-        bool found = false;
-        ordered_scan(ts.e2, n_keep, [&](int i, double cum) {
-            if (!found && (double) u < cum) { pi = i; found = true; }
-            return found;
-        });
+        if (p.race_pick && p.n_drawn == 0 && n_keep > 0) {
+            pi = race_pick_index(ts.x, ts.id, n_keep, p, t);
+        } else {
+            const float u = philox_uniform(p.seed, row_counter(p, t));
+            bool found = false;
+            ordered_scan(ts.e2, n_keep, [&](int i, double cum) {
+                if (!found && (double) u < cum) { pi = i; found = true; }
+                return found;
+            });
+        }
         out[t] = t < p.n_drawn && n_keep > 0 ? drawn_pick(ts.id, [&](int i) { return ts.e2[i]; }, n_keep, p, t, ts.id[pi])
                                               : ts.id[pi];
         if (qprob != nullptr && t < nq) {
